@@ -1,0 +1,16 @@
+# Secrets and runtime state
+bot/.env
+state/
+www/photos/
+www/archive/
+www/photos.json
+www/config.json
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Test output
+tests/artifacts/

@@ -1,0 +1,13 @@
+# Runtime dependencies, pinned (direct deps first, then their dependencies).
+# All have manylinux aarch64 wheels for Python 3.11-3.13.
+python-telegram-bot==22.8
+pillow==13.0.0
+pillow-heif==1.9.0
+
+anyio==4.16.0
+certifi==2026.11.20
+h11==0.16.0
+httpcore==1.0.9
+httpx==0.28.1
+idna==3.22
+typing_extensions==4.16.0
