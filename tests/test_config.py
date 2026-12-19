@@ -1,0 +1,80 @@
+import json
+
+from frame import config
+from frame.config import Settings, parse_quiet_hours
+
+
+def write_env(tmp_path, text):
+    (tmp_path / "bot").mkdir(exist_ok=True)
+    env = tmp_path / "bot" / ".env"
+    env.write_text(text)
+    return env
+
+
+def test_defaults_without_env(tmp_path):
+    s = Settings.load(base=tmp_path)
+    assert s.bot_token == "" and s.slide_seconds == 30 and s.quiet_hours == ("23:00", "07:00")
+    assert s.display_power == "wlopm" and s.rotate == 0 and s.captions is False
+
+
+def test_parses_example_env(tmp_path):
+    from pathlib import Path
+    example = Path(config.DEFAULT_FRAME_DIR, "bot", ".env.example").read_text()
+    s = Settings.load(write_env(tmp_path, example), base=tmp_path)
+    assert s.slide_seconds == 30 and s.fade_seconds == 2 and s.max_edge == 1600
+    assert s.tz == "America/New_York"
+
+
+def test_parses_values_quotes_and_comments(tmp_path):
+    env = write_env(tmp_path, """
+# comment
+export BOT_TOKEN="123:abc"
+ALLOWED_IDS=111, 222 ,x
+ADMIN_IDS=333
+NAMES=111=Mom,222=Uncle Bob, bad
+SLIDE_SECONDS=12   # trailing comment
+FADE_SECONDS=20
+QUIET_HOURS=22:30-6:15
+DISPLAY_POWER=UHUBCTL
+ROTATE=180
+CAPTIONS=on
+""")
+    s = Settings.load(env, base=tmp_path)
+    assert s.bot_token == "123:abc"
+    assert s.allowed_ids == {111, 222} and s.admin_ids == {333}
+    assert s.names == {111: "Mom", 222: "Uncle Bob"}
+    assert s.slide_seconds == 12 and s.fade_seconds == 6  # fade capped at half a slide
+    assert s.quiet_hours == ("22:30", "06:15")
+    assert s.display_power == "uhubctl" and s.rotate == 180 and s.captions
+    assert s.is_allowed(333) and s.is_admin(333) and not s.is_admin(111) and not s.is_allowed(999)
+
+
+def test_bad_values_fall_back(tmp_path):
+    env = write_env(tmp_path, "SLIDE_SECONDS=abc\nROTATE=45\nDISPLAY_POWER=hdmi\nQUIET_HOURS=late\nMAX_EDGE=5\n")
+    s = Settings.load(env, base=tmp_path)
+    assert s.slide_seconds == 30 and s.rotate == 0 and s.display_power == "wlopm"
+    assert s.quiet_hours == ("23:00", "07:00") and s.max_edge == 1600
+
+
+def test_quiet_hours_off():
+    assert parse_quiet_hours("off") is None and parse_quiet_hours("") is None
+    assert parse_quiet_hours("07:00-07:00") is None
+
+
+def test_page_config_preserves_paused(tmp_path):
+    s = Settings.load(base=tmp_path)
+    config.write_page_config(s, paused=True)
+    config.write_page_config(s)  # re-render (install.sh) keeps the flag
+    data = json.loads((tmp_path / "www" / "config.json").read_text())
+    assert data["paused"] is True and data["slide_seconds"] == 30 and data["quiet_hours"] == "23:00-07:00"
+    config.write_page_config(s, paused=False)
+    assert config.read_paused(s) is False
+
+
+def test_render_cli_writes_shell_env(tmp_path, capsys):
+    write_env(tmp_path, "NAMES=1=Aunt May's\nQUIET_HOURS=off\n")
+    assert config.main(["--frame-dir", str(tmp_path), "render"]) == 0
+    env = (tmp_path / "state" / "frame.env").read_text()
+    assert "QUIET_START=''" in env and "DISPLAY_POWER=wlopm" in env
+    assert config.main(["--frame-dir", str(tmp_path), "get", "bot_token"]) == 0
+    assert config.main(["--frame-dir", str(tmp_path), "get", "allowed_ids"]) == 0
