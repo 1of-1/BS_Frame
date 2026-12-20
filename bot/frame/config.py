@@ -128,6 +128,7 @@ class Settings:
     captions: bool = False
     tz: str = "America/New_York"
     output: str = "HDMI-A-1"
+    owner_name: str = "Grant"
     frame_dir: Path = field(default_factory=frame_dir)
 
     @property
@@ -188,6 +189,7 @@ class Settings:
         s.rotate = rotate if rotate in ROTATIONS else 0
         s.tz = raw.get("TZ", s.tz).strip() or s.tz
         s.output = raw.get("OUTPUT", s.output).strip() or s.output
+        s.owner_name = raw.get("OWNER_NAME", s.owner_name).strip() or s.owner_name
         return s
 
     # ---- rendering for the page and the shell scripts ----
