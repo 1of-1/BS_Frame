@@ -1,0 +1,420 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Photo frame</title>
+<!--
+  Self-contained slideshow for the photo frame. No CDN, no framework, no build.
+
+  Reads photos.json (polled every 60 s) and config.json (written by
+  scripts/install.sh; "paused" is toggled by the bot).
+
+  Test hooks:
+    ?now=2026-12-25T23:30   fake the wall clock (frame-local time); it then ticks normally
+    ?fast=1                 short slide/fade/poll timings
+    ?test=1                 publish state as JSON in the hidden #state element
+-->
+<style>
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    overflow: hidden; background: #000; color: #fff;
+    cursor: none; user-select: none; -webkit-user-select: none;
+    font-family: system-ui, "Noto Sans", "DejaVu Sans", sans-serif;
+  }
+  * { cursor: none !important; }
+  ::-webkit-scrollbar { display: none; }
+
+  .layer {
+    position: absolute; inset: 0; opacity: 0; z-index: 1;
+    transition-property: opacity; transition-timing-function: ease-in-out;
+    transition-duration: 0ms;
+  }
+  /* Backdrop: the photo drawn once per slide into a tiny canvas (blurred and
+     darkened there), then stretched to fill the screen. The GPU only scales a
+     small texture during the fade, which keeps a Pi 4 smooth. */
+  .layer canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  .layer img {
+    position: absolute; inset: 0; width: 100%; height: 100%;
+    object-fit: contain; display: block;
+  }
+  .caption {
+    position: absolute; left: 2.6vmin; bottom: 2.2vmin; max-width: 80%;
+    font-size: max(12px, 3.4vmin); line-height: 1.2; letter-spacing: 0.01em;
+    color: rgba(255, 255, 255, 0.88);
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.95), 0 0 10px rgba(0, 0, 0, 0.7);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .caption:empty { display: none; }
+
+  #empty {
+    position: absolute; inset: 0; z-index: 5; display: none;
+    flex-direction: column; align-items: center; justify-content: center;
+    gap: 3vmin; padding: 6vmin; box-sizing: border-box; text-align: center;
+    background: radial-gradient(ellipse at center, #1d2733 0%, #0b0f14 70%, #000 100%);
+  }
+  #empty.show { display: flex; }
+  #empty svg { width: 16vmin; height: 16vmin; opacity: 0.9; }
+  #empty h1 { margin: 0; font-weight: 600; font-size: max(18px, 6.2vmin); line-height: 1.2; }
+  #empty p { margin: 0; font-size: max(13px, 3.8vmin); color: rgba(255, 255, 255, 0.7); }
+
+  #overlay {
+    position: fixed; inset: 0; z-index: 10; background: #000;
+    opacity: 1; transition: opacity 1.5s ease-in-out; pointer-events: none;
+  }
+  #overlay.off { opacity: 0; }
+  #state { display: none; }
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<div id="empty" role="status">
+  <svg viewBox="0 0 64 64" fill="none" stroke="#fff" stroke-width="3" stroke-linejoin="round" aria-hidden="true">
+    <path d="M8 20h10l5-7h18l5 7h10v32H8z"/>
+    <circle cx="32" cy="35" r="10"/>
+  </svg>
+  <h1>Send a photo to the frame's Telegram bot</h1>
+  <p>It will appear here within a minute.</p>
+</div>
+<div id="overlay"></div>
+<pre id="state" hidden></pre>
+
+<script>
+(() => {
+  'use strict';
+
+  // ------------------------------------------------------------------ setup
+  const params = new URLSearchParams(location.search);
+  const FAST = params.get('fast') === '1';
+  const TEST = params.get('test') === '1';
+
+  const DEFAULTS = { slide_seconds: 30, fade_seconds: 2, quiet_hours: '23:00-07:00',
+                     captions: false, tz: '', paused: false };
+  let cfg = Object.assign({}, DEFAULTS);
+
+  const slideMs = () => FAST ? 1500 : Math.max(3, cfg.slide_seconds) * 1000;
+  const fadeMs = () => FAST ? 300 : Math.min(Math.max(0, cfg.fade_seconds) * 1000, slideMs() / 2);
+  const POLL_MS = FAST ? 1000 : 60000;
+  const CLOCK_MS = FAST ? 500 : 15000;
+  const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+  const $ = (id) => document.getElementById(id);
+  const stage = $('stage'), emptyEl = $('empty'), overlay = $('overlay'), stateEl = $('state');
+
+  // Two layers, created once and reused forever (no DOM growth).
+  function makeLayer() {
+    const el = document.createElement('div');
+    el.className = 'layer';
+    const canvas = document.createElement('canvas');
+    const img = new Image();
+    img.decoding = 'async';
+    img.alt = '';
+    const cap = document.createElement('div');
+    cap.className = 'caption';
+    el.append(canvas, img, cap);
+    stage.append(el);
+    return { el, canvas, ctx: canvas.getContext('2d'), img, cap, file: null };
+  }
+  const layers = [makeLayer(), makeLayer()];
+  let active = 0;           // index of the layer currently on screen
+  let fadeEndsAt = 0;
+  let hideTimer = null;
+
+  // ------------------------------------------------------------------ clock
+  // Wall-clock time in the frame's time zone. ?now= sets a fake start time
+  // that is read as frame-local and then advances in real time.
+  const bootReal = Date.now();
+  let fakeStart = null;
+  {
+    const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?/.exec(params.get('now') || '');
+    if (m) fakeStart = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0));
+  }
+  let tzFormatter = null, tzFormatterFor = null;
+  function wallClock() {
+    if (fakeStart !== null) {
+      const d = new Date(fakeStart + (Date.now() - bootReal));
+      return { min: d.getUTCHours() * 60 + d.getUTCMinutes(), year: d.getUTCFullYear() };
+    }
+    const now = new Date();
+    if (cfg.tz) {
+      try {
+        if (tzFormatterFor !== cfg.tz) {
+          tzFormatter = new Intl.DateTimeFormat('en-US', { timeZone: cfg.tz, hourCycle: 'h23',
+            year: 'numeric', hour: '2-digit', minute: '2-digit' });
+          tzFormatterFor = cfg.tz;
+        }
+        const parts = {};
+        for (const p of tzFormatter.formatToParts(now)) parts[p.type] = p.value;
+        return { min: (+parts.hour % 24) * 60 + +parts.minute, year: +parts.year };
+      } catch (e) { /* unknown zone: fall back to the system clock */ }
+    }
+    return { min: now.getHours() * 60 + now.getMinutes(), year: now.getFullYear() };
+  }
+  function hhmm(s) {
+    const m = /^\s*(\d{1,2}):(\d{2})\s*$/.exec(s || '');
+    return m && +m[1] < 24 && +m[2] < 60 ? +m[1] * 60 + +m[2] : null;
+  }
+  function inQuietHours() {
+    const [a, b] = String(cfg.quiet_hours || '').split('-');
+    const start = hhmm(a), end = hhmm(b);
+    if (start === null || end === null || start === end) return false;
+    const now = wallClock().min;
+    return start < end ? (now >= start && now < end) : (now >= start || now < end);
+  }
+  const blackout = () => !!cfg.paused || inQuietHours();
+
+  // ------------------------------------------------------------------ data
+  let photos = [];          // current list of {file, from, taken, added}
+  let byFile = new Map();
+  let queue = [];           // files left in this shuffled round, front = next
+  let loaded = false;       // have we ever had a good list?
+  let current = null;
+  let shown = 0, failed = 0, lastFetchError = '';
+  const history = [];       // last few files shown (bounded, for tests)
+
+  function normalize(data) {
+    const items = Array.isArray(data) ? data
+      : (data && typeof data === 'object' && Array.isArray(data.photos)) ? data.photos : null;
+    if (!items) return null;
+    const out = [], seen = new Set();
+    for (const it of items) {
+      const p = typeof it === 'string' ? { file: it }
+        : (it && typeof it === 'object' && typeof it.file === 'string') ? it : null;
+      if (!p || !p.file || seen.has(p.file)) continue;
+      seen.add(p.file);
+      out.push({ file: p.file, from: String(p.from || ''), taken: String(p.taken || ''),
+                 added: String(p.added || '') });
+    }
+    return out;
+  }
+  const urlFor = (file) => file.includes('/') ? file : 'photos/' + encodeURIComponent(file);
+
+  function shuffle(a) {
+    for (let i = a.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [a[i], a[j]] = [a[j], a[i]];
+    }
+    return a;
+  }
+
+  function applyList(list) {
+    const first = !loaded;
+    const wasEmpty = photos.length === 0;
+    const next = new Map(list.map((p) => [p.file, p]));
+    const fresh = first ? [] : list.filter((p) => !byFile.has(p.file)).map((p) => p.file);
+    const freshSet = new Set(fresh);
+    photos = list;
+    byFile = next;
+    loaded = true;
+    if (first) {
+      queue = shuffle(list.map((p) => p.file));
+    } else {
+      // Drop removed files; newly added photos jump to the front, in the order sent.
+      queue = fresh.concat(queue.filter((f) => next.has(f) && !freshSet.has(f)));
+    }
+    updateEmpty();
+    if (photos.length && (first || wasEmpty || (current && !next.has(current)))) kick();
+  }
+
+  function nextFile() {
+    if (!photos.length) return null;
+    if (!queue.length) {
+      queue = shuffle(photos.map((p) => p.file));
+      if (queue.length > 1 && queue[0] === current) queue.push(queue.shift());
+    }
+    return queue.shift();
+  }
+
+  async function fetchJSON(name) {
+    const r = await fetch(name + '?t=' + Date.now(), { cache: 'no-store' });
+    if (r.status === 404) return { missing: true };
+    if (!r.ok) throw new Error(name + ': HTTP ' + r.status);
+    return { data: await r.json() };
+  }
+
+  async function refreshPhotos() {
+    try {
+      const res = await fetchJSON('photos.json');
+      const list = res.missing ? [] : normalize(res.data);
+      if (!list) throw new Error('photos.json: unexpected format');
+      applyList(list);
+      lastFetchError = '';
+    } catch (e) {
+      lastFetchError = String((e && e.message) || e);  // keep the last good list
+    }
+  }
+
+  async function refreshConfig() {
+    try {
+      const res = await fetchJSON('config.json');
+      if (res.missing || !res.data || typeof res.data !== 'object') return;
+      const d = res.data, c = Object.assign({}, DEFAULTS);
+      if (Number.isFinite(+d.slide_seconds) && +d.slide_seconds > 0) c.slide_seconds = +d.slide_seconds;
+      if (Number.isFinite(+d.fade_seconds) && +d.fade_seconds >= 0) c.fade_seconds = +d.fade_seconds;
+      if (typeof d.quiet_hours === 'string') c.quiet_hours = d.quiet_hours;
+      c.captions = d.captions === true;
+      c.paused = d.paused === true;
+      c.tz = typeof d.tz === 'string' ? d.tz : '';
+      cfg = c;
+    } catch (e) { /* keep the current config */ }
+  }
+
+  // ------------------------------------------------------------------ drawing
+  function drawBackdrop(L) {
+    const vw = window.innerWidth || 800, vh = window.innerHeight || 480;
+    const cw = Math.max(16, Math.round(vw / 10)), ch = Math.max(10, Math.round(vh / 10));
+    if (L.canvas.width !== cw) L.canvas.width = cw;
+    if (L.canvas.height !== ch) L.canvas.height = ch;
+    const ctx = L.ctx, iw = L.img.naturalWidth, ih = L.img.naturalHeight;
+    if (!iw || !ih) return;
+    const pad = 4;  // overscan so the blur doesn't pull black in from the edges
+    const s = Math.max((cw + 2 * pad) / iw, (ch + 2 * pad) / ih);
+    const dw = iw * s, dh = ih * s;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.filter = 'blur(1.5px)';
+    ctx.drawImage(L.img, (cw - dw) / 2, (ch - dh) / 2, dw, dh);
+    ctx.filter = 'none';
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
+    ctx.fillRect(0, 0, cw, ch);
+  }
+
+  function captionFor(p) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(p.taken || p.added || '');
+    let date = '';
+    if (m && +m[2] >= 1 && +m[2] <= 12) {
+      date = MONTHS[+m[2] - 1] + ' ' + (+m[3]);
+      if (+m[1] !== wallClock().year) date += ', ' + m[1];
+    }
+    return [p.from ? 'from ' + p.from : '', date].filter(Boolean).join(' · ');
+  }
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  async function showPhoto(file) {
+    // Never touch the layer underneath while a fade is still running.
+    const wait = fadeEndsAt - Date.now();
+    if (wait > 0) await sleep(wait + 30);
+    const L = layers[1 - active], A = layers[active];
+    L.img.src = urlFor(file);
+    try {
+      await L.img.decode();          // decode fully before the fade starts
+    } catch (e) {
+      L.img.removeAttribute('src');
+      return false;
+    }
+    if (!L.img.naturalWidth) return false;
+    drawBackdrop(L);
+    L.file = file;
+    L.cap.textContent = cfg.captions ? captionFor(byFile.get(file) || { file }) : '';
+
+    const fade = fadeMs();
+    A.el.style.zIndex = '1';
+    L.el.style.zIndex = '2';
+    L.el.style.transitionDuration = fade + 'ms';
+    L.el.style.opacity = '1';        // incoming fades in over the outgoing one: no dip to black
+    fadeEndsAt = Date.now() + fade;
+    clearTimeout(hideTimer);
+    hideTimer = setTimeout(() => {
+      A.el.style.transitionDuration = '0ms';
+      A.el.style.opacity = '0';
+      A.img.removeAttribute('src');  // let the browser free the old bitmap
+      A.file = null;
+    }, fade + 20);
+    active = 1 - active;
+    current = file;
+    shown++;
+    history.push(file);
+    if (history.length > 12) history.shift();
+    return true;
+  }
+
+  function hideLayers() {
+    for (const L of layers) {
+      L.el.style.transitionDuration = '0ms';
+      L.el.style.opacity = '0';
+      L.img.removeAttribute('src');
+      L.file = null;
+    }
+    current = null;
+  }
+
+  function updateEmpty() {
+    const empty = loaded && photos.length === 0;
+    emptyEl.classList.toggle('show', empty);
+    if (empty && current) hideLayers();
+  }
+
+  // ------------------------------------------------------------------ loop
+  let slideTimer = null, advancing = false, pendingKick = false;
+
+  async function advance() {
+    clearTimeout(slideTimer);
+    if (advancing) { pendingKick = true; return; }
+    advancing = true;
+    try {
+      if (photos.length && !blackout()) {
+        const tries = Math.min(photos.length, 25);  // skip broken files, but never spin
+        for (let i = 0; i < tries; i++) {
+          const file = nextFile();
+          if (!file) break;
+          if (file === current && photos.length === 1) break;  // nothing else to show
+          if (await showPhoto(file)) break;
+          failed++;
+        }
+      }
+    } finally {
+      advancing = false;
+      publish();
+      if (pendingKick) { pendingKick = false; slideTimer = setTimeout(advance, 0); }
+      else slideTimer = setTimeout(advance, slideMs());
+    }
+  }
+  function kick() { clearTimeout(slideTimer); slideTimer = setTimeout(advance, 0); }
+
+  let wasBlack = true;
+  const loadedAt = Date.now();
+  function updateOverlay() {
+    const black = blackout();
+    overlay.classList.toggle('off', !black);
+    if (black && !wasBlack && !TEST && !FAST && Date.now() - loadedAt > 20 * 3600 * 1000) {
+      // Once a day, at the start of quiet hours (screen already black), start
+      // fresh. Cheap insurance against slow leaks over months of uptime.
+      location.reload();
+      return;
+    }
+    if (!black && wasBlack && loaded) kick();  // morning: show a fresh photo
+    wasBlack = black;
+  }
+
+  function publish() {
+    if (!TEST) return;
+    stateEl.textContent = JSON.stringify({
+      loaded, current, shown, failed, listSize: photos.length,
+      queueHead: queue.slice(0, 5), history: history.slice(),
+      overlay: blackout(), quiet: inQuietHours(), paused: !!cfg.paused,
+      empty: emptyEl.classList.contains('show'), lastFetchError,
+      caption: layers[active].cap.textContent, clockMin: wallClock().min,
+      slideMs: slideMs(), fadeMs: fadeMs(),
+    });
+  }
+
+  window.addEventListener('resize', () => { if (layers[active].file) drawBackdrop(layers[active]); });
+
+  async function poll() {
+    await refreshConfig();
+    await refreshPhotos();
+    updateOverlay();
+    publish();
+  }
+
+  async function start() {
+    await poll();
+    setInterval(poll, POLL_MS);
+    setInterval(() => { updateOverlay(); publish(); }, CLOCK_MS);
+  }
+  start();
+})();
+</script>
+</body>
+</html>
