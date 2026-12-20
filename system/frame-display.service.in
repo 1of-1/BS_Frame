@@ -1,0 +1,8 @@
+# Rendered by scripts/install.sh. Edit the template in ~/frame/system/, not this copy.
+# Runs as root (uhubctl needs it); display.sh drops to @USER@ for wlopm.
+[Unit]
+Description=Photo frame night mode (screen on/off from QUIET_HOURS)
+
+[Service]
+Type=oneshot
+ExecStart=@FRAME_DIR@/scripts/display.sh auto --wait 180

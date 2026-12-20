@@ -1,0 +1,23 @@
+# Rendered by scripts/install.sh. Edit the template in ~/frame/system/, not this copy.
+[Unit]
+Description=Photo frame web server (127.0.0.1:8080)
+After=network.target
+
+[Service]
+Type=simple
+User=@USER@
+Group=@GROUP@
+WorkingDirectory=@FRAME_DIR@/bot
+Environment=PYTHONUNBUFFERED=1
+ExecStart=@FRAME_DIR@/.venv/bin/python -m frame.web --root @FRAME_DIR@/www --host 127.0.0.1 --port 8080
+Restart=always
+RestartSec=5
+# Nothing outside this machine may talk to it, even if the bind address changed.
+IPAddressAllow=localhost
+IPAddressDeny=any
+NoNewPrivileges=yes
+ProtectSystem=full
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

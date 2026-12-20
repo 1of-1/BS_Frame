@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# Switch the frame's screen on or off.
+#
+#   display.sh on | off      switch now
+#   display.sh auto          on or off depending on QUIET_HOURS (used by the timer)
+#   display.sh status        show what the compositor reports
+#
+# Options: --wait N   wait up to N seconds for the Wayland session (wlopm mode)
+#          --dry-run  print the command instead of running it
+# The method comes from DISPLAY_POWER in bot/.env (via state/frame.env):
+#   wlopm   - wlopm --off/--on <output> inside the user's Wayland session
+#   uhubctl - cut USB power to the screen: uhubctl -l 1-1 -a off/on
+#             (on a Pi 4 all four USB ports switch together)
+#   overlay - do nothing; the page draws a black overlay during quiet hours
+set -euo pipefail
+
+FRAME_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DISPLAY_POWER=wlopm
+OUTPUT=HDMI-A-1
+QUIET_START=23:00
+QUIET_END=07:00
+ENV_FILE="${FRAME_ENV_SH:-$FRAME_DIR/state/frame.env}"
+if [ -r "$ENV_FILE" ]; then
+    # shellcheck source=/dev/null
+    . "$ENV_FILE"
+fi
+
+action="${1:-}"
+[ $# -gt 0 ] && shift
+WAIT=0
+DRY_RUN=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --wait) WAIT="${2:?--wait needs seconds}"; shift ;;
+        --dry-run) DRY_RUN=1 ;;
+        *) echo "unknown option: $1" >&2; exit 2 ;;
+    esac
+    shift
+done
+
+log() { echo "display: $*"; }
+
+run() {
+    if [ "$DRY_RUN" -eq 1 ]; then
+        echo "[dry-run] $*"
+    else
+        "$@"
+    fi
+}
+
+# The frame's user owns the checkout; the Wayland session belongs to them.
+FRAME_USER="$(stat -c %U "$FRAME_DIR")"
+FRAME_UID="$(id -u "$FRAME_USER")"
+
+to_minutes() {
+    local h=${1%%:*} m=${1##*:}
+    echo $((10#$h * 60 + 10#$m))
+}
+
+in_quiet_hours() {
+    [ -n "$QUIET_START" ] && [ -n "$QUIET_END" ] || return 1
+    local now start end
+    now=$(to_minutes "${FRAME_NOW:-$(date +%H:%M)}")
+    start=$(to_minutes "$QUIET_START")
+    end=$(to_minutes "$QUIET_END")
+    if [ "$start" -eq "$end" ]; then return 1; fi
+    if [ "$start" -lt "$end" ]; then
+        [ "$now" -ge "$start" ] && [ "$now" -lt "$end" ]
+    else
+        [ "$now" -ge "$start" ] || [ "$now" -lt "$end" ]
+    fi
+}
+
+find_wayland() {
+    # Sets XDG_RUNTIME_DIR and WAYLAND_DISPLAY for the frame user's session.
+    local deadline=$((SECONDS + WAIT)) sock
+    XDG_RUNTIME_DIR="/run/user/$FRAME_UID"
+    while :; do
+        for sock in "$XDG_RUNTIME_DIR"/wayland-*; do
+            case "$sock" in *.lock) continue ;; esac
+            if [ -S "$sock" ]; then
+                WAYLAND_DISPLAY="$(basename "$sock")"
+                return 0
+            fi
+        done
+        [ "$SECONDS" -lt "$deadline" ] || return 1
+        sleep 3
+    done
+}
+
+wlopm_cmd() {
+    if [ "$DRY_RUN" -eq 1 ]; then
+        echo "[dry-run] wlopm $* (as $FRAME_USER in its Wayland session)"
+        return 0
+    fi
+    if ! find_wayland; then
+        log "no Wayland session found under /run/user/$FRAME_UID"
+        return 1
+    fi
+    if [ "$(id -u)" -eq 0 ] && [ "$FRAME_UID" -ne 0 ]; then
+        runuser -u "$FRAME_USER" -- env XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+            WAYLAND_DISPLAY="$WAYLAND_DISPLAY" wlopm "$@"
+    else
+        XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" WAYLAND_DISPLAY="$WAYLAND_DISPLAY" wlopm "$@"
+    fi
+}
+
+uhubctl_cmd() {
+    if [ "$(id -u)" -eq 0 ]; then
+        run uhubctl -l 1-1 -a "$1"
+    else
+        run sudo uhubctl -l 1-1 -a "$1"
+    fi
+}
+
+switch() {  # switch on|off
+    local state=$1
+    case "$DISPLAY_POWER" in
+        wlopm) wlopm_cmd "--$state" "$OUTPUT" ;;
+        uhubctl) uhubctl_cmd "$state" ;;
+        overlay) log "DISPLAY_POWER=overlay: nothing to switch (the page shows black at night)" ;;
+        *) log "unknown DISPLAY_POWER=$DISPLAY_POWER"; return 2 ;;
+    esac
+    log "screen $state ($DISPLAY_POWER)"
+}
+
+case "$action" in
+    on | off) switch "$action" ;;
+    auto)
+        if in_quiet_hours; then switch off; else switch on; fi
+        ;;
+    status)
+        case "$DISPLAY_POWER" in
+            wlopm) wlopm_cmd ;;
+            uhubctl) run uhubctl -l 1-1 ;;
+            *) log "DISPLAY_POWER=$DISPLAY_POWER" ;;
+        esac
+        if in_quiet_hours; then log "now inside quiet hours ($QUIET_START-$QUIET_END)"; else log "now outside quiet hours"; fi
+        ;;
+    *)
+        echo "usage: $(basename "$0") on|off|auto|status [--wait N] [--dry-run]" >&2
+        exit 2
+        ;;
+esac

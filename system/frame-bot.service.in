@@ -1,0 +1,26 @@
+# Rendered by scripts/install.sh. Edit the template in ~/frame/system/, not this copy.
+[Unit]
+Description=Photo frame Telegram bot
+Wants=network-online.target
+After=network-online.target frame-web.service
+# Never give up restarting (Wi-Fi outages, Telegram outages).
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=@USER@
+Group=@GROUP@
+WorkingDirectory=@FRAME_DIR@/bot
+Environment=PYTHONUNBUFFERED=1
+ExecStart=@FRAME_DIR@/.venv/bin/python -m frame.bot
+Restart=always
+RestartSec=10
+# Exit code 78 means "BOT_TOKEN missing in bot/.env": wait for a manual restart.
+RestartPreventExitStatus=78
+MemoryMax=1G
+NoNewPrivileges=yes
+ProtectSystem=full
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
