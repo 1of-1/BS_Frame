@@ -91,6 +91,18 @@ def test_huge_image_is_resized_to_max_edge():
     assert decode(out).size == (1600, 1067)
 
 
+def test_large_rotated_jpeg_uses_draft_and_orientation():
+    """A 4000x3000 camera JPEG with orientation 6 (decoded at reduced scale)."""
+    from imgutil import INVERSE
+    im = upright(4000, 3000).transpose(INVERSE[6])  # stored sideways: 3000x4000
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    out = process_image(to_bytes(im, "JPEG", exif=exif.tobytes(), quality=85), max_edge=1600)
+    assert (out.width, out.height) == (1600, 1200)
+    shown = decode(out)
+    assert near(px(shown, 200, 150), RED) and near(px(shown, 1400, 150), GREEN)
+
+
 def test_portrait_resize_limits_long_edge():
     out = process_image(to_bytes(Image.new("RGB", (2000, 4000), RED), "PNG"), max_edge=1000)
     assert (out.width, out.height) == (500, 1000)

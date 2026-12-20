@@ -5,4 +5,6 @@ Description=Photo frame night mode (screen on/off from QUIET_HOURS)
 
 [Service]
 Type=oneshot
+# display.sh may wait up to 180 s for the desktop session after boot.
+TimeoutStartSec=300
 ExecStart=@FRAME_DIR@/scripts/display.sh auto --wait 180

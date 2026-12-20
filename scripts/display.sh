@@ -17,6 +17,7 @@ set -euo pipefail
 FRAME_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DISPLAY_POWER=wlopm
 OUTPUT=HDMI-A-1
+ROTATE=0
 QUIET_START=23:00
 QUIET_END=07:00
 ENV_FILE="${FRAME_ENV_SH:-$FRAME_DIR/state/frame.env}"
@@ -88,9 +89,9 @@ find_wayland() {
     done
 }
 
-wlopm_cmd() {
+in_session() {  # run a command as the frame user inside its Wayland session
     if [ "$DRY_RUN" -eq 1 ]; then
-        echo "[dry-run] wlopm $* (as $FRAME_USER in its Wayland session)"
+        echo "[dry-run] $* (as $FRAME_USER in its Wayland session)"
         return 0
     fi
     if ! find_wayland; then
@@ -99,10 +100,29 @@ wlopm_cmd() {
     fi
     if [ "$(id -u)" -eq 0 ] && [ "$FRAME_UID" -ne 0 ]; then
         runuser -u "$FRAME_USER" -- env XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
-            WAYLAND_DISPLAY="$WAYLAND_DISPLAY" wlopm "$@"
+            WAYLAND_DISPLAY="$WAYLAND_DISPLAY" "$@"
     else
-        XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" WAYLAND_DISPLAY="$WAYLAND_DISPLAY" wlopm "$@"
+        XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" WAYLAND_DISPLAY="$WAYLAND_DISPLAY" "$@"
     fi
+}
+
+wlopm_cmd() { in_session wlopm "$@"; }
+
+reapply_rotation() {
+    # If the panel lost power, the compositor may re-create the output with
+    # the default transform. Put ROTATE back (best effort).
+    local transform=normal
+    case "${ROTATE:-0}" in 90 | 180 | 270) transform=$ROTATE ;; esac
+    command -v wlr-randr >/dev/null 2>&1 || [ "$DRY_RUN" -eq 1 ] || return 0
+    local _
+    for _ in 1 2 3 4 5; do
+        if in_session wlr-randr --output "$OUTPUT" --transform "$transform" 2>/dev/null; then
+            return 0
+        fi
+        [ "$DRY_RUN" -eq 1 ] && return 0
+        sleep 3
+    done
+    log "could not re-apply rotation $transform to $OUTPUT"
 }
 
 uhubctl_cmd() {
@@ -122,6 +142,10 @@ switch() {  # switch on|off
         *) log "unknown DISPLAY_POWER=$DISPLAY_POWER"; return 2 ;;
     esac
     log "screen $state ($DISPLAY_POWER)"
+    if [ "$state" = on ] && [ "$DISPLAY_POWER" = uhubctl ]; then
+        [ "$DRY_RUN" -eq 1 ] || sleep 4  # give the panel time to come up
+        reapply_rotation || true
+    fi
 }
 
 case "$action" in

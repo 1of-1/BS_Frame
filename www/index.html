@@ -379,9 +379,11 @@
     overlay.classList.toggle('off', !black);
     if (black && !wasBlack && !TEST && !FAST && Date.now() - loadedAt > 20 * 3600 * 1000) {
       // Once a day, at the start of quiet hours (screen already black), start
-      // fresh. Cheap insurance against slow leaks over months of uptime.
-      location.reload();
-      return;
+      // fresh. Cheap insurance against slow leaks over months of uptime. Only
+      // reload if the server answers, or Chromium would sit on an error page.
+      fetch('index.html?t=' + Date.now(), { cache: 'no-store' })
+        .then((r) => { if (r.ok) location.reload(); })
+        .catch(() => {});
     }
     if (!black && wasBlack && loaded) kick();  // morning: show a fresh photo
     wasBlack = black;

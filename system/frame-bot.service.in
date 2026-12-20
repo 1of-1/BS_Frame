@@ -17,7 +17,7 @@ Restart=always
 RestartSec=10
 # Exit code 78 means "BOT_TOKEN missing in bot/.env": wait for a manual restart.
 RestartPreventExitStatus=78
-MemoryMax=1G
+MemoryMax=1500M
 NoNewPrivileges=yes
 ProtectSystem=full
 PrivateTmp=yes

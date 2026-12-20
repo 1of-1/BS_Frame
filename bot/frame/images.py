@@ -48,9 +48,10 @@ MAX_FILE_BYTES = 20 * 1024 * 1024  # also the Bot API download limit
 # Pixel caps, checked from the header before anything is decoded. JPEG gets a
 # higher cap because draft() lets libjpeg decode it at 1/2, 1/4 or 1/8 scale,
 # so even a 200 MP phone photo needs little memory. Other formats decode at
-# full size (3-4 bytes per pixel), so they are capped lower for a 3 GB Pi.
+# full size (3-4 bytes per pixel, plus copies while converting), so they are
+# capped lower for a 3 GB Pi. 64 MP still covers 48 MP iPhone HEICs.
 MAX_PIXELS_JPEG = 250_000_000
-MAX_PIXELS_OTHER = 100_000_000
+MAX_PIXELS_OTHER = 64_000_000
 Image.MAX_IMAGE_PIXELS = MAX_PIXELS_JPEG  # Pillow's own bomb check, as a backstop
 
 # Decoders Pillow may use. Multi-picture JPEGs (MPO) open through the JPEG

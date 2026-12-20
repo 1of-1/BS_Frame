@@ -278,3 +278,11 @@ def test_ingest_wrapper_dry_run(tmp_path):
     assert res.returncode == 0, res.stderr
     assert "Dry run: would have added 3, skipped 0 duplicate(s), 0 failed." in res.stdout
     assert not (tmp_path / "frame" / "www" / "photos.json").exists()
+
+
+def test_display_on_with_uhubctl_reapplies_rotation(frame_env):
+    res = sh("bash", ROOT / "scripts" / "display.sh", "on", "--dry-run",
+             env={"FRAME_ENV_SH": frame_env(DISPLAY_POWER="uhubctl", ROTATE="180")})
+    assert res.returncode == 0, res.stderr
+    assert "uhubctl -l 1-1 -a on" in res.stdout
+    assert "wlr-randr --output HDMI-A-1 --transform 180" in res.stdout
