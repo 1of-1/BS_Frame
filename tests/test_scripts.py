@@ -286,3 +286,26 @@ def test_display_on_with_uhubctl_reapplies_rotation(frame_env):
     assert res.returncode == 0, res.stderr
     assert "uhubctl -l 1-1 -a on" in res.stdout
     assert "wlr-randr --output HDMI-A-1 --transform 180" in res.stdout
+
+
+def test_install_dry_run_shows_fan_change(tmp_path):
+    boot = tmp_path / "config.txt"
+    boot.write_text("dtparam=audio=on\n[all]\ndtoverlay=gpio-fan,gpiopin=14,temp=80000\n")
+    before = boot.read_text()
+    res = sh("bash", ROOT / "scripts" / "install.sh", "--dry-run", env={"BOOT_CONFIG": str(boot)})
+    assert res.returncode == 0, res.stderr
+    assert "fan on GPIO 14, switches on at 65°C" in res.stdout
+    assert "+dtoverlay=gpio-fan,gpiopin=14,temp=65000" in res.stdout
+    assert "+# disabled by photo frame installer: dtoverlay=gpio-fan,gpiopin=14,temp=80000" in res.stdout
+    assert boot.read_text() == before, "dry run must not touch config.txt"
+
+
+def test_healthcheck_reports_missing_fan(tmp_path):
+    frame = tmp_path / "frame"
+    (frame / "scripts").mkdir(parents=True)
+    (frame / "state").mkdir()
+    shutil.copy(ROOT / "scripts" / "healthcheck.sh", frame / "scripts" / "healthcheck.sh")
+    (frame / "state" / "frame.env").write_text("FAN_GPIO='14'\nFAN_TEMP='65'\n")
+    res = sh("bash", frame / "scripts" / "healthcheck.sh")
+    has_fan = any("fan" in p.read_text() for p in Path("/sys/class/thermal").glob("cooling_device*/type"))
+    assert ("not detected on GPIO 14" in res.stdout) != has_fan

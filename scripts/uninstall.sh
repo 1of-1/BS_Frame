@@ -46,6 +46,15 @@ for f in /etc/NetworkManager/conf.d/frame-wifi-powersave.conf \
 done
 as_root systemctl daemon-reexec || true
 as_root systemctl restart systemd-journald || true
+for boot_config in /boot/firmware/config.txt /boot/config.txt; do
+    if [ -f "$boot_config" ] && grep -q "BEGIN photo frame fan" "$boot_config"; then
+        tmp="$(mktemp)"
+        env PYTHONPATH="$FRAME_DIR/bot" python3 -m frame.config bootconfig --remove "$boot_config" >"$tmp"
+        as_root cp "$tmp" "$boot_config"
+        rm -f "$tmp"
+        echo "Removed the fan setting from $boot_config (takes effect after a reboot)."
+    fi
+done
 
 echo "==> Removing the Python virtualenv"
 [ -d "$FRAME_DIR/.venv" ] && run rm -rf "$FRAME_DIR/.venv"

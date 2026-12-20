@@ -66,6 +66,29 @@ else
     if [ -n "$t" ]; then row "temperature" "$((t / 1000))'C"; else row "temperature" "unknown (no vcgencmd)"; fi
 fi
 
+FAN_GPIO=0
+FAN_TEMP=65
+if [ -r "$FRAME_DIR/state/frame.env" ]; then
+    # shellcheck source=/dev/null
+    . "$FRAME_DIR/state/frame.env"
+fi
+if [ "${FAN_GPIO:-0}" != 0 ]; then
+    fan_state=""
+    for dev in /sys/class/thermal/cooling_device*; do
+        if grep -q fan "$dev/type" 2>/dev/null; then
+            fan_state="$(cat "$dev/cur_state" 2>/dev/null)"
+            break
+        fi
+    done
+    if [ -z "$fan_state" ]; then
+        warn "fan" "not detected on GPIO $FAN_GPIO (reboot after install.sh; check the wiring)"
+    elif [ "$fan_state" -gt 0 ]; then
+        ok "fan" "spinning (switches on at ${FAN_TEMP}'C)"
+    else
+        ok "fan" "off (switches on at ${FAN_TEMP}'C)"
+    fi
+fi
+
 read -r size used avail pct < <(df -h --output=size,used,avail,pcent "$FRAME_DIR" | tail -1)
 pct_num="${pct%\%}"
 if [ "$pct_num" -ge 95 ]; then bad "disk" "$avail free of $size ($pct used)"

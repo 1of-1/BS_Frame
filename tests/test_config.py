@@ -78,3 +78,71 @@ def test_render_cli_writes_shell_env(tmp_path, capsys):
     assert "QUIET_START=''" in env and "DISPLAY_POWER=wlopm" in env
     assert config.main(["--frame-dir", str(tmp_path), "get", "bot_token"]) == 0
     assert config.main(["--frame-dir", str(tmp_path), "get", "allowed_ids"]) == 0
+
+
+# ---------------------------------------------------------------- case fan
+
+from frame.config import FAN_BEGIN, FAN_DISABLED, render_boot_config
+
+STOCK = """# For more options and information see
+# http://rptl.io/configtxt
+dtparam=audio=on
+camera_auto_detect=1
+display_auto_detect=1
+dtoverlay=vc4-kms-v3d
+max_framebuffers=2
+arm_64bit=1
+
+[cm4]
+otg_mode=1
+
+[all]
+"""
+
+
+def test_fan_settings_parse(tmp_path):
+    s = Settings.load(base=tmp_path)
+    assert s.fan_gpio == 14 and s.fan_temp == 65
+    s = Settings.load(write_env(tmp_path, "FAN_GPIO=18\nFAN_TEMP=70\n"), base=tmp_path)
+    assert s.fan_gpio == 18 and s.fan_temp == 70
+    s = Settings.load(write_env(tmp_path, "FAN_GPIO=off\nFAN_TEMP=120\n"), base=tmp_path)
+    assert s.fan_gpio == 0 and s.fan_temp == 65
+    s = Settings.load(write_env(tmp_path, "FAN_GPIO=99\n"), base=tmp_path)
+    assert s.fan_gpio == 14
+
+
+def test_fan_block_appended_under_all_and_idempotent():
+    once = render_boot_config(STOCK, 14, 65)
+    assert once.startswith(STOCK.rstrip("\n"))
+    assert once.endswith(f"\n\n{FAN_BEGIN}\n[all]\ndtoverlay=gpio-fan,gpiopin=14,temp=65000\n# END photo frame fan\n")
+    assert render_boot_config(once, 14, 65) == once
+    changed = render_boot_config(once, 14, 70)
+    assert "temp=70000" in changed and "temp=65000" not in changed and changed.count(FAN_BEGIN) == 1
+
+
+def test_existing_raspi_config_fan_line_is_replaced_then_restored():
+    text = STOCK + "dtoverlay=gpio-fan,gpiopin=14,temp=80000\n"
+    ours = render_boot_config(text, 14, 65)
+    assert f"{FAN_DISABLED}dtoverlay=gpio-fan,gpiopin=14,temp=80000" in ours
+    active = [line for line in ours.splitlines() if line.startswith("dtoverlay=gpio-fan")]
+    assert active == ["dtoverlay=gpio-fan,gpiopin=14,temp=65000"]
+    assert render_boot_config(ours, 14, 65) == ours
+    removed = render_boot_config(ours, 0, 65)
+    assert FAN_BEGIN not in removed and FAN_DISABLED not in removed
+    assert removed == text
+
+
+def test_fan_off_leaves_stock_config_alone():
+    assert render_boot_config(STOCK, 0, 65) == STOCK
+
+
+def test_bootconfig_cli(tmp_path, capsys):
+    cfg = tmp_path / "config.txt"
+    cfg.write_text(STOCK)
+    write_env(tmp_path, "FAN_TEMP=60\n")
+    assert config.main(["--frame-dir", str(tmp_path), "bootconfig", str(cfg)]) == 0
+    out = capsys.readouterr().out
+    assert "dtoverlay=gpio-fan,gpiopin=14,temp=60000" in out
+    cfg.write_text(out)
+    assert config.main(["--frame-dir", str(tmp_path), "bootconfig", "--remove", str(cfg)]) == 0
+    assert capsys.readouterr().out == STOCK

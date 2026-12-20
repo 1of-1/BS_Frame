@@ -366,3 +366,25 @@ def test_main_exits_with_config_error_without_token(tmp_path, monkeypatch):
     monkeypatch.setenv("FRAME_DIR", str(tmp_path))
     monkeypatch.setenv("FRAME_ENV", str(tmp_path / "missing.env"))
     assert botmod.main() == botmod.EX_CONFIG
+
+
+def test_read_fan_and_status_line(env, tmp_path, monkeypatch):
+    thermal = tmp_path / "thermal"
+    assert botmod.read_fan(thermal) is None
+    for i, (kind, state) in enumerate((("cpu-cooling", "0"), ("gpio-fan", "1"))):
+        dev = thermal / f"cooling_device{i}"
+        dev.mkdir(parents=True)
+        (dev / "type").write_text(kind + "\n")
+        (dev / "cur_state").write_text(state + "\n")
+    assert botmod.read_fan(thermal) is True
+    (thermal / "cooling_device1" / "cur_state").write_text("0\n")
+    assert botmod.read_fan(thermal) is False
+
+    monkeypatch.setattr(botmod, "read_fan", lambda: True)
+    msg = FakeMessage()
+    run(env.fb.cmd_status(FakeUpdate(ADMIN, msg), env.ctx))
+    assert "Fan: spinning (switches on at 65°C)" in msg.replies[0]
+    monkeypatch.setattr(botmod, "read_fan", lambda: None)
+    msg = FakeMessage()
+    run(env.fb.cmd_status(FakeUpdate(ADMIN, msg), env.ctx))
+    assert "Fan: not detected" in msg.replies[0]

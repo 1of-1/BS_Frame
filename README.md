@@ -21,15 +21,16 @@ Nothing listens on the network: the bot uses long polling, and the web server bi
 6. [Collect the family's Telegram IDs](#6-collect-the-familys-telegram-ids)
 7. [Choose a night mode](#7-choose-a-night-mode)
 8. [Rotation](#8-rotation)
-9. [Tailscale for remote access](#9-tailscale-for-remote-access)
-10. [Day-to-day maintenance](#10-day-to-day-maintenance)
-11. [Backing up and restoring](#11-backing-up-and-restoring)
-12. [Troubleshooting](#12-troubleshooting)
-13. [Development and tests](#13-development-and-tests)
+9. [The case fan](#9-the-case-fan)
+10. [Tailscale for remote access](#10-tailscale-for-remote-access)
+11. [Day-to-day maintenance](#11-day-to-day-maintenance)
+12. [Backing up and restoring](#12-backing-up-and-restoring)
+13. [Troubleshooting](#13-troubleshooting)
+14. [Development and tests](#14-development-and-tests)
 
 ## 1. What you need
 
-You need a Raspberry Pi 4 Model B (3 GB is plenty), its official 5.1 V 3 A USB-C power supply, a 16 GB or larger microSD card (an "endurance" card is worth it for a device that runs all year), and the 7-inch 800×480 HDMI panel, connected to the Pi's HDMI 0 port (`HDMI-A-1`, the one nearest the USB-C socket) and powered from one of the Pi's USB-A ports.
+You need a Raspberry Pi 4 Model B (3 GB is plenty), its official 5.1 V 3 A USB-C power supply, a 16 GB or larger microSD card (an "endurance" card is worth it for a device that runs all year), and the 7-inch 800×480 HDMI panel, connected to the Pi's HDMI 0 port (`HDMI-A-1`, the one nearest the USB-C socket) and powered from one of the Pi's USB-A ports. For cooling, the official Raspberry Pi 4 Case Fan, wired to the GPIO header (section 9).
 
 The official power supply matters. Under-voltage is the most common cause of a Pi that freezes after a few weeks, and the panel draws its power through the Pi. `scripts/healthcheck.sh` reports it.
 
@@ -104,7 +105,7 @@ Run the installer as your normal user (it uses `sudo` itself):
 ~/frame/scripts/install.sh
 ```
 
-It installs the packages (`python3-venv`, `wlopm`, `wlr-randr`, `uhubctl`, `curl`), creates `~/frame/.venv` with the pinned requirements, creates the photo folders, renders and starts the systemd units, writes `www/config.json`, adds the kiosk to `~/.config/labwc/autostart`, turns off screen blanking and Wi-Fi power saving, caps the journal at 50 MB, enables the hardware watchdog, sets the time zone from `TZ`, and finishes with a checklist of anything left to do. It is idempotent, so run it again whenever you change `bot/.env`. Add `--dry-run` to see every action without changing anything.
+It installs the packages (`python3-venv`, `wlopm`, `wlr-randr`, `uhubctl`, `curl`), creates `~/frame/.venv` with the pinned requirements, creates the photo folders, renders and starts the systemd units, writes `www/config.json`, adds the kiosk to `~/.config/labwc/autostart`, turns off screen blanking and Wi-Fi power saving, caps the journal at 50 MB, enables the hardware watchdog, sets up the case fan in `config.txt`, sets the time zone from `TZ`, and finishes with a checklist of anything left to do. It is idempotent, so run it again whenever you change `bot/.env`. Add `--dry-run` to see every action without changing anything.
 
 Then reboot once so the desktop session starts the kiosk:
 
@@ -168,7 +169,34 @@ If the frame is mounted upside down, set `ROTATE=180` in `bot/.env` (90 and 270 
 
 `system/kiosk.sh` applies the rotation with `wlr-randr` each time the desktop session starts.
 
-## 9. Tailscale for remote access
+## 9. The case fan
+
+The frame uses the official **Raspberry Pi 4 Case Fan** instead of a heatsink. The fan only runs when the Pi gets warm. The kernel's `gpio-fan` driver switches it through one GPIO pin, using the processor's own temperature sensor, so no extra program is running for it.
+
+**Wiring.** Plug the fan's three wires onto the GPIO header:
+
+| Fan wire | GPIO header pin | Signal |
+|---|---|---|
+| Red | pin 4 | 5 V |
+| Black | pin 6 | Ground |
+| Blue | pin 8 | GPIO 14 (switches the fan) |
+
+The installer adds this block to the end of `/boot/firmware/config.txt`, keeping a one-time backup in `config.txt.frame-backup`:
+
+```
+# BEGIN photo frame fan (managed by ~/frame/scripts/install.sh from bot/.env)
+[all]
+dtoverlay=gpio-fan,gpiopin=14,temp=65000
+# END photo frame fan
+```
+
+If raspi-config had already set up a fan, the installer comments out that line so there's only one fan setting. The fan setting takes effect **after a reboot**, and the installer's checklist reminds you.
+
+**Tuning.** `FAN_TEMP` in `bot/.env` sets the switch-on temperature (default 65°C, allowed 40–85). The Pi 4 starts slowing itself down at 80°C, so 65°C keeps a margin while the fan stays quiet most of the time. Inside a closed frame, try 60°C. Set `FAN_GPIO=off` if there's no switchable fan; the installer then removes its block and restores any earlier fan line. After changing either setting, run `~/frame/scripts/install.sh` and reboot.
+
+**Checking it.** `/status` in the bot and `scripts/healthcheck.sh` both show whether the fan is spinning, along with the temperature. To check the wiring, set `FAN_TEMP=40` for one reboot. The fan should start within a minute of the desktop appearing.
+
+## 10. Tailscale for remote access
 
 On the Pi:
 
@@ -184,7 +212,7 @@ Open the login link it prints and add the Pi to your tailnet. From then on you c
 
 Two settings matter for a device you can't touch for months. In the Tailscale admin console, open the machine's menu and choose **Disable key expiry**; otherwise the node drops off after the default expiry (180 days). The installer has already turned off Wi-Fi power saving, which otherwise makes idle Pis fall off the network.
 
-## 10. Day-to-day maintenance
+## 11. Day-to-day maintenance
 
 Update to the latest code (keeps photos and settings):
 
@@ -218,7 +246,7 @@ Past `MAX_PHOTOS` (default 2000), the oldest photos move to `www/archive/` (neve
 
 To remove everything except the photos and settings, run `~/frame/scripts/uninstall.sh`.
 
-## 11. Backing up and restoring
+## 12. Backing up and restoring
 
 ### The photos and settings (do this regularly)
 
@@ -261,7 +289,7 @@ On macOS, use `/dev/rdiskN` after `diskutil unmountDisk /dev/diskN`. On Windows,
 
 If `photos.json` is lost but the photos survive, the bot rebuilds the list from `www/photos/` on its next write. Names and capture dates are lost that way, but the photos are not.
 
-## 12. Troubleshooting
+## 13. Troubleshooting
 
 | Symptom | Likely cause | What to do |
 |---|---|---|
@@ -276,13 +304,15 @@ If `photos.json` is lost but the photos survive, the bot rebuilds the list from 
 | Rotation lost after the night | The output was re-created when the panel lost power | `display.sh on` re-applies it. Reboot if it persists. |
 | Screen goes blank after 10 minutes | Screen blanking still on | `sudo raspi-config` → Display Options → Screen Blanking → No, and check for `swayidle` in `~/.config/labwc/autostart`. |
 | Kiosk shows a Chromium error page | The server was down when Chromium loaded | `sudo systemctl restart frame-web`. The page recovers on its own once loaded; reboot to reset the kiosk. |
+| Fan never spins | Not wired to pin 8, no reboot since install, or the Pi isn't warm yet | `scripts/healthcheck.sh` shows the fan. Check the blue wire is on pin 8 (GPIO 14), reboot, or test with `FAN_TEMP=40`. |
+| Fan runs all the time | `FAN_TEMP` too low for the room, or the case is poorly ventilated | Raise `FAN_TEMP`, re-run `install.sh` and reboot. Check `vcgencmd measure_temp`. |
 | Rainbow square or lightning bolt, random freezes | Under-voltage | `vcgencmd get_throttled` (see healthcheck). Use the official 3 A supply. |
 | Pi drops off Tailscale after days | Wi-Fi power saving or Tailscale key expiry | `iw dev wlan0 get power_save` should say off. Disable key expiry in the Tailscale console. |
 | SD card filling up | Too many photos or logs | `df -h`, lower `MAX_PHOTOS`, and move `www/archive/` off the Pi. The journal is capped at 50 MB. |
 | A photo looks wrong (sideways, colours) | Unusual EXIF or colour profile | Send the photo again as a file, or `/undo` and resend. |
 | Frozen completely | Hardware hang | The watchdog should reboot it within a minute. If not, unplug for 10 seconds. |
 
-## 13. Development and tests
+## 14. Development and tests
 
 ```bash
 make test

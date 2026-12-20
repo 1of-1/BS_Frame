@@ -57,6 +57,7 @@ Sources: the behaviour of Pillow, pillow-heif, python-telegram-bot 22.8, Chromiu
 - **Extras I added:**
     - The hardware watchdog (`RuntimeWatchdogSec=14s`), so a hung Pi reboots itself. I chose 14 s because the Pi 4 watchdog's maximum is about 15 s.
     - `RuntimeMaxUse=20M` for the volatile journal, alongside `SystemMaxUse=50M`.
+- **Case fan via the kernel, not a script.** The official Raspberry Pi 4 Case Fan is switched by GPIO 14 through the `gpio-fan` device-tree overlay (`dtoverlay=gpio-fan,gpiopin=14,temp=65000` in `config.txt`). The kernel's thermal framework switches it, so nothing can crash and leave the fan off, and there's no polling process. I picked 65°C as the default (raspi-config's default is 80°C, which is where the Pi 4 starts throttling): inside a frame the fan only needs to keep a margin, and lower settings mean more noise in a living room. `install.sh` owns a marked block at the end of `config.txt`, under `[all]` so no earlier `[cm4]`-style section swallows it. It comments out any other `gpio-fan` line while active, restores it when removed, and writes with plain `cp` plus rename because `config.txt` lives on a FAT partition that refuses `chmod` and `chown`.
 - **Wi-Fi power saving** is disabled through NetworkManager (`wifi.powersave = 2`) and, where possible, immediately with `iw`.
 
 ## Can only be checked on the real Pi
@@ -79,3 +80,9 @@ Work through this after the first install. Each item says what to run and what t
 14. **Real Telegram traffic.** Send a compressed photo, an iPhone HEIC as a file, a 10-photo album, a PDF, a video, a duplicate, and a message from a non-allowed account, then try `/undo`, `/recent`, `/status`, `/pause` and `/resume`. Large file downloads over slow Wi-Fi use a 60 s read timeout.
 15. **Power supply.** `vcgencmd get_throttled` should be `0x0` after a day with the panel powered from USB.
 16. **Tailscale key expiry** is disabled for the node in the admin console.
+17. **The case fan (verify on Pi).** The wiring (red to pin 4, black to pin 6, blue to pin 8 / GPIO 14) and the overlay name and parameters come from my training knowledge of the official fan and Raspberry Pi's overlay README, not from a device. After `install.sh` and a reboot:
+    - `grep gpio-fan /boot/firmware/config.txt` shows the block.
+    - `cat /sys/class/thermal/cooling_device*/type` lists a fan device. If it doesn't, the driver didn't load, so check `dmesg | grep -i fan`.
+    - With `FAN_TEMP=40` and a reboot, the fan spins and `/status` says "Fan: spinning".
+    - The fan stops again once the Pi has cooled. I believe the overlay's default hysteresis is 10°C, which is why the example file only says "cooled a little".
+    - GPIO 14 is also the serial port's transmit pin. Leave the serial console off (the default), or the fan may flicker.

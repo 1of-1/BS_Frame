@@ -310,6 +310,44 @@ EOF
     as_root systemctl daemon-reexec
 fi
 
+# ---------------------------------------------------------------- case fan
+
+say "Case fan"
+BOOT_CONFIG="${BOOT_CONFIG:-}"
+if [ -z "$BOOT_CONFIG" ]; then
+    for candidate in /boot/firmware/config.txt /boot/config.txt; do
+        if [ -f "$candidate" ]; then BOOT_CONFIG="$candidate"; break; fi
+    done
+fi
+if [ -z "$BOOT_CONFIG" ]; then
+    note "no config.txt found (not a Raspberry Pi?); skipping"
+else
+    fan_gpio="$(cfg get fan_gpio)"
+    if [ "$fan_gpio" = 0 ]; then
+        note "FAN_GPIO=off: removing any fan setting this installer added"
+    else
+        note "fan on GPIO $fan_gpio, switches on at $(cfg get fan_temp)°C"
+    fi
+    new_boot="$(mktemp)"
+    cfg bootconfig "$BOOT_CONFIG" >"$new_boot"
+    if cmp -s "$new_boot" "$BOOT_CONFIG"; then
+        note "unchanged: $BOOT_CONFIG"
+    elif dry; then
+        note "[dry-run] would change $BOOT_CONFIG:"
+        diff -u "$BOOT_CONFIG" "$new_boot" | sed 's/^/        | /' || true
+    else
+        # config.txt lives on the FAT boot partition: plain cp + rename (no
+        # chmod/chown, which FAT refuses), with a one-time backup.
+        [ -f "$BOOT_CONFIG.frame-backup" ] || "${SUDO[@]}" cp "$BOOT_CONFIG" "$BOOT_CONFIG.frame-backup"
+        "${SUDO[@]}" cp "$new_boot" "$BOOT_CONFIG.frame-new"
+        "${SUDO[@]}" mv "$BOOT_CONFIG.frame-new" "$BOOT_CONFIG"
+        sync
+        note "updated $BOOT_CONFIG (backup: $BOOT_CONFIG.frame-backup)"
+        todo "Reboot (sudo reboot) so the new fan setting takes effect"
+    fi
+    rm -f "$new_boot"
+fi
+
 # ---------------------------------------------------------------- checklist
 
 command -v tailscale >/dev/null 2>&1 ||

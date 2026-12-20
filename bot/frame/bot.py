@@ -280,6 +280,10 @@ class FrameBot:
             pass
         lines.append(up)
         lines.append(f"Temperature: {read_temperature() or 'unknown'}")
+        if self.settings.fan_gpio:
+            fan = read_fan()
+            state = {True: "spinning", False: "off"}.get(fan, "not detected (reboot after install?)")
+            lines.append(f"Fan: {state} (switches on at {self.settings.fan_temp}°C)")
         try:
             du = shutil.disk_usage(self.settings.www_dir)
             lines.append(f"Free disk: {du.free / 1e9:.1f} GB of {du.total / 1e9:.1f} GB")
@@ -438,6 +442,17 @@ def read_temperature() -> str | None:
         return f"{milli / 1000:.1f}°C"
     except (OSError, ValueError):
         return None
+
+
+def read_fan(thermal: Path = Path("/sys/class/thermal")) -> bool | None:
+    """True/False if the gpio-fan cooling device is on/off, None if absent."""
+    for dev in sorted(thermal.glob("cooling_device*")):
+        try:
+            if "fan" in (dev / "type").read_text():
+                return int((dev / "cur_state").read_text().strip()) > 0
+        except (OSError, ValueError):
+            continue
+    return None
 
 
 def setup_logging(token: str) -> None:
