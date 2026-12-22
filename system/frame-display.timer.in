@@ -1,0 +1,14 @@
+# Rendered by scripts/install.sh from QUIET_HOURS in bot/.env.
+# At each boundary and shortly after boot, display.sh works out whether the
+# screen should be on or off right now, so a reboot at night stays dark.
+[Unit]
+Description=Photo frame night mode schedule
+
+[Timer]
+@ONCALENDAR@
+OnBootSec=90s
+AccuracySec=1s
+Unit=frame-display.service
+
+[Install]
+WantedBy=timers.target

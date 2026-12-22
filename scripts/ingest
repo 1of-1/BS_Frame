@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Import photos from folders or files into the frame (same pipeline as the bot).
+#   scripts/ingest [--dry-run] [--from NAME] <folders or files>...
+# Run as the frame's normal user, not with sudo.
+set -euo pipefail
+CODE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export FRAME_DIR="${FRAME_DIR:-$CODE_DIR}"
+PY="$CODE_DIR/.venv/bin/python"
+if [ ! -x "$PY" ]; then
+    echo "No virtualenv at $CODE_DIR/.venv; run scripts/install.sh first." >&2
+    exit 1
+fi
+export PYTHONPATH="$CODE_DIR/bot${PYTHONPATH:+:$PYTHONPATH}"
+exec "$PY" -m frame.ingest "$@"

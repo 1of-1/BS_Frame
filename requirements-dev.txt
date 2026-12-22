@@ -1,0 +1,5 @@
+# Development and test tools (not installed on the Pi).
+-r requirements.txt
+pytest==9.2.0
+playwright==1.66.1
+shellcheck-py==0.12.0.1
