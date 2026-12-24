@@ -26,7 +26,8 @@ Nothing listens on the network: the bot uses long polling, and the web server bi
 11. [Day-to-day maintenance](#11-day-to-day-maintenance)
 12. [Backing up and restoring](#12-backing-up-and-restoring)
 13. [Troubleshooting](#13-troubleshooting)
-14. [Development and tests](#14-development-and-tests)
+14. [Boot screen and watermark](#14-boot-screen-and-watermark)
+15. [Development and tests](#15-development-and-tests)
 
 ## 1. What you need
 
@@ -301,6 +302,7 @@ If `photos.json` is lost but the photos survive, the bot rebuilds the list from 
 | Picture is upside down | Mounting orientation | `ROTATE=180` in `bot/.env`, `scripts/install.sh`, reboot. |
 | Screen stays lit at night | The panel ignores DPMS (`wlopm`) | Try `DISPLAY_POWER=uhubctl` (section 7). The page's black overlay still covers it meanwhile. |
 | Screen doesn't come back in the morning with `uhubctl` | The panel didn't re-detect HDMI after power-up | Run `scripts/display.sh on`. If it recurs, add `video=HDMI-A-1:800x480@60D` to `/boot/firmware/cmdline.txt` to force the output on, and reboot. |
+| Raspberry Pi logo or a black gap at startup, or a visible mouse pointer | The boot screen isn't fully installed | `scripts/boot-screen.sh --check` shows which part is missing. Run `scripts/boot-screen.sh` again (section 14). |
 | Rotation lost after the night | The output was re-created when the panel lost power | `display.sh on` re-applies it. Reboot if it persists. |
 | Screen goes blank after 10 minutes | Screen blanking still on | `sudo raspi-config` → Display Options → Screen Blanking → No, and check for `swayidle` in `~/.config/labwc/autostart`. |
 | Kiosk shows a Chromium error page | The server was down when Chromium loaded | `sudo systemctl restart frame-web`. The page recovers on its own once loaded; reboot to reset the kiosk. |
@@ -312,7 +314,23 @@ If `photos.json` is lost but the photos survive, the bot rebuilds the list from 
 | A photo looks wrong (sideways, colours) | Unusual EXIF or colour profile | Send the photo again as a file, or `/undo` and resend. |
 | Frozen completely | Hardware hang | The watchdog should reboot it within a minute. If not, unplug for 10 seconds. |
 
-## 14. Development and tests
+## 14. Boot screen and watermark
+
+**The boot screen** is optional. It shows the Baumann Solutions logo at startup and shutdown, keeps it up in place of the desktop until the slideshow opens, and hides the mouse pointer. Run it once the slideshow already starts by itself after a reboot:
+
+```bash
+~/frame/scripts/boot-screen.sh
+```
+
+It ends with a checklist. If every line says `[ ok ]`, reboot. If any says `[FAIL]`, fix that first; the output is also in `state/boot-screen.log`. The first few seconds after power-on stay black, because nothing that can draw has loaded yet.
+
+Run it again after changing `ROTATE` (after `install.sh`). `--check` only reports, and `--undo` restores the original boot screen and desktop.
+
+**The watermark** is part of `www/index.html`, so it needs no setup. It sits above the photos and below the black night-time overlay. To remove it, delete the block between the two `bs-watermark` comments.
+
+To change the design, edit and run `branding/draw.py`, which redraws the boot pictures. The watermark is a separate vector copy.
+
+## 15. Development and tests
 
 ```bash
 make test
@@ -322,4 +340,4 @@ This creates `.venv` with the dev tools (pytest, Playwright, shellcheck), then r
 
 `make test-fast` skips the browser tests. You can try the page by hand by running `python -m frame.web --root www --port 8080` from `bot/`, then opening `http://127.0.0.1:8080/?fast=1&test=1`. The page's test hooks are `?now=2026-12-25T23:30` (fake clock), `?fast=1` (short timings) and `?test=1` (state as JSON in `#state`).
 
-Layout: `bot/frame/` holds the Python package (`images.py` pipeline and library, `bot.py`, `ingest.py`, `config.py`, `web.py`). The page is `www/index.html`, systemd templates and `kiosk.sh` live in `system/`, and the maintenance scripts are in `scripts/`.
+Layout: `bot/frame/` holds the Python package (`images.py` pipeline and library, `bot.py`, `ingest.py`, `config.py`, `web.py`). The page is `www/index.html`, systemd templates and `kiosk.sh` live in `system/`, the maintenance scripts are in `scripts/`, and the logo artwork is in `branding/`.

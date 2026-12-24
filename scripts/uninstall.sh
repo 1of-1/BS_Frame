@@ -56,6 +56,11 @@ for boot_config in /boot/firmware/config.txt /boot/config.txt; do
     fi
 done
 
+if [ -d /usr/share/plymouth/themes/baumann-solutions ]; then
+    echo "==> Restoring the original boot screen and desktop"
+    run "$FRAME_DIR/scripts/boot-screen.sh" --undo || true
+fi
+
 echo "==> Removing the Python virtualenv"
 [ -d "$FRAME_DIR/.venv" ] && run rm -rf "$FRAME_DIR/.venv"
 
