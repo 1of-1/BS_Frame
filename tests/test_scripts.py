@@ -309,3 +309,80 @@ def test_healthcheck_reports_missing_fan(tmp_path):
     res = sh("bash", frame / "scripts" / "healthcheck.sh")
     has_fan = any("fan" in p.read_text() for p in Path("/sys/class/thermal").glob("cooling_device*/type"))
     assert ("not detected on GPIO 14" in res.stdout) != has_fan
+
+
+# ---------------------------------------------------------------- boot screen
+
+@pytest.fixture
+def fake_pi(tmp_path):
+    """A copy of the scripts, a fake Pi filesystem and stand-ins for the system tools."""
+    frame, root, home, bin_ = (tmp_path / d for d in ("frame", "root", "home", "bin"))
+    (frame / "state").mkdir(parents=True)
+    shutil.copytree(ROOT / "scripts", frame / "scripts")
+    shutil.copytree(ROOT / "branding", frame / "branding")
+    (frame / "state" / "frame.env").write_text("ROTATE=180\nOUTPUT=HDMI-A-1\n")
+    files = {
+        root / "etc/xdg/labwc/autostart":
+            "/usr/bin/lwrespawn /usr/bin/pcmanfm-pi &\n/usr/bin/lwrespawn /usr/bin/wf-panel-pi &\n/usr/bin/kanshi &\n",
+        root / "boot/firmware/cmdline.txt": "console=tty1 root=PARTUUID=abc-02 rootwait quiet splash\n",
+        root / "boot/firmware/config.txt": "auto_initramfs=1\n",
+        home / ".config/labwc/autostart": "/home/x/frame/system/kiosk.sh &\n",
+        home / ".config/labwc/environment": "XCURSOR_THEME=PiXtrix\n",
+    }
+    for path, text in files.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    (tmp_path / "theme").write_text("pix\n")
+    tools = {
+        "plymouth-set-default-theme": f'[ $# = 0 ] && cat {tmp_path}/theme || echo "$1" >{tmp_path}/theme',
+        "update-initramfs": "exit 0",
+        "lsinitramfs": "printf '%s\\n' x/themes/baumann-solutions/splash.png x/plymouth/script.so x/vc4/vc4.ko.xz",
+        "dpkg-query": "printf 'install ok installed'",
+        "swaybg": "exit 0",
+    }
+    bin_.mkdir()
+    for name, body in tools.items():
+        (bin_ / name).write_text(f"#!/bin/sh\n{body}\n")
+        (bin_ / name).chmod(0o755)
+    env = {"HOME": str(home), "BS_ROOT": str(root), "PATH": f"{bin_}{os.pathsep}{os.environ['PATH']}"}
+
+    def run(*args):
+        return sh("bash", frame / "scripts" / "boot-screen.sh", *args, env=env)
+
+    run.root, run.files, run.frame, run.bin = root, files, frame, bin_
+    run.theme = lambda: (tmp_path / "theme").read_text().strip()
+    return run
+
+
+def test_boot_screen_install_repeat_and_undo(fake_pi):
+    assert fake_pi("--check").returncode != 0
+    res = fake_pi()
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "[FAIL]" not in res.stdout
+    assert fake_pi.theme() == "baumann-solutions"
+    splash = fake_pi.root / "usr/share/plymouth/themes/baumann-solutions/splash.png"
+    assert splash.read_bytes() == (ROOT / "branding" / "boot-180.png").read_bytes()
+    after = {p: p.read_text() for p in fake_pi.files}
+    assert fake_pi().returncode == 0
+    assert {p: p.read_text() for p in fake_pi.files} == after, "a second run changed something"
+
+    res = fake_pi("--undo")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert fake_pi.theme() == "pix"
+    for path, text in fake_pi.files.items():
+        assert path.read_text().rstrip("\n") == text.rstrip("\n"), path
+    assert not [p for p in fake_pi.root.rglob("*") if "baumann" in p.name or p.name == "bs-splash"]
+
+
+def test_boot_screen_reports_a_missing_display_driver(fake_pi):
+    (fake_pi.bin / "lsinitramfs").write_text("#!/bin/sh\necho x/themes/baumann-solutions/splash.png x/plymouth/script.so\n")
+    res = fake_pi()
+    assert res.returncode == 1
+    assert "[FAIL] display driver" in res.stdout
+
+
+def test_boot_screen_needs_its_artwork(fake_pi):
+    (fake_pi.frame / "branding" / "boot-180.png").unlink()
+    res = fake_pi()
+    assert res.returncode == 1 and "boot-180.png is missing" in res.stdout
+    assert fake_pi.theme() == "pix"

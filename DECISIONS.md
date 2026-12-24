@@ -60,6 +60,14 @@ Sources: the behaviour of Pillow, pillow-heif, python-telegram-bot 22.8, Chromiu
 - **Case fan via the kernel, not a script.** The official Raspberry Pi 4 Case Fan is switched by GPIO 14 through the `gpio-fan` device-tree overlay (`dtoverlay=gpio-fan,gpiopin=14,temp=65000` in `config.txt`). The kernel's thermal framework switches it, so nothing can crash and leave the fan off, and there's no polling process. I picked 65°C as the default (raspi-config's default is 80°C, which is where the Pi 4 starts throttling): inside a frame the fan only needs to keep a margin, and lower settings mean more noise in a living room. `install.sh` owns a marked block at the end of `config.txt`, under `[all]` so no earlier `[cm4]`-style section swallows it. It comments out any other `gpio-fan` line while active, restores it when removed, and writes with plain `cp` plus rename because `config.txt` lives on a FAT partition that refuses `chmod` and `chown`.
 - **Wi-Fi power saving** is disabled through NetworkManager (`wifi.powersave = 2`) and, where possible, immediately with `iw`.
 
+## Boot screen and watermark
+
+- **A separate script.** `scripts/boot-screen.sh` changes the boot settings and rebuilds the startup image, so `install.sh` and `update.sh` never run it.
+- **The display driver is added by name.** Raspberry Pi OS sets `MODULES=dep`, and a rebuilt startup image can then lose the display driver, which leaves the boot screen black. In a test build with Ubuntu's Raspberry Pi kernel (6.8), `MODULES=most` alone still left `vc4` out, so a small initramfs hook adds it.
+- **No early exit.** The first version used `set -e` and could stop halfway without saying which parts were missing. This one carries on and ends with a checklist.
+- **The pointer is hidden with an invisible cursor theme.** The page already uses `cursor: none`, but that only applies once Chromium has pointer focus. Until then labwc draws its own arrow.
+- **The watermark is its own layer** at z-index 3, above both photo layers (1 and 2), below the empty screen (5) and the night overlay (10). The name is drawn as outlines, so the Pi doesn't need the font.
+
 ## Can only be checked on the real Pi
 
 Work through this after the first install. Each item says what to run and what to expect.
@@ -86,3 +94,4 @@ Work through this after the first install. Each item says what to run and what t
     - With `FAN_TEMP=40` and a reboot, the fan spins and `/status` says "Fan: spinning".
     - The fan stops again once the Pi has cooled. I believe the overlay's default hysteresis is 10°C, which is why the example file only says "cooled a little".
     - GPIO 14 is also the serial port's transmit pin. Leave the serial console off (the default), or the fan may flicker.
+18. **The boot screen (verify on Pi).** Tested with the real Plymouth and labwc on Ubuntu, not on a Pi. After `scripts/boot-screen.sh` and a reboot, the logo should show at startup and shutdown and until the slideshow opens, with no pointer. `scripts/boot-screen.sh --check` should be all `[ ok ]`.

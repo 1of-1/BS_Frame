@@ -23,6 +23,8 @@ system/
   *.service.in *.timer.in   systemd unit templates rendered by install.sh
 scripts/
   install.sh uninstall.sh update.sh healthcheck.sh display.sh ingest
+  boot-screen.sh        optional logo at startup and shutdown
+branding/               logo artwork for the boot screen, and the script that draws it
 state/                  runtime state: last error, rendered shell env (gitignored)
 tests/                  pytest: pipeline, bot (fakes), page (Playwright), scripts
 ```

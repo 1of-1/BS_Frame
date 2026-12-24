@@ -393,3 +393,30 @@ def test_web_server_hides_dotfiles_and_listings(site):
         assert exc.value.code == 404
     with urllib.request.urlopen(site.base + "config.json") as r:
         assert r.headers["Cache-Control"] == "no-store"
+
+
+def test_watermark_stays_above_the_photos(site, page):
+    site.photos([{"file": f} for f in PHOTOS])
+    page.goto(site.url())
+    wait_for(page, lambda s: s["shown"] >= 1, what="first photo")
+    box = page.locator("#watermark").bounding_box()
+    assert 0 <= 800 - (box["x"] + box["width"]) < 24 and 0 <= 480 - (box["y"] + box["height"]) < 24
+    for _ in range(30):  # across several slides and fades
+        assert page.evaluate("""() => {
+            const z = (e) => +getComputedStyle(e).zIndex, mark = document.getElementById('watermark');
+            return [...document.querySelectorAll('.layer')].every((l) => z(l) < z(mark));
+        }""")
+        page.wait_for_timeout(100)
+    assert page.locator("#watermark").bounding_box() == box
+    page.screenshot(path=ARTIFACTS / "watermark.png")
+
+
+def test_long_caption_stops_before_the_watermark(site, page):
+    site.config(captions=True)
+    site.photos([{"file": "a-landscape.jpg", "from": "Somebody with a very long name " * 6, "taken": "2024-07-04"}])
+    page.goto(site.url())
+    s = wait_for(page, lambda s: s["shown"] >= 1 and s["caption"], what="caption")
+    assert s["caption"]
+    right = page.evaluate("""() => Math.max(...[...document.querySelectorAll('.caption')]
+        .filter((c) => c.textContent).map((c) => c.getBoundingClientRect().right))""")
+    assert right < page.locator("#watermark").bounding_box()["x"]
