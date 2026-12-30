@@ -38,7 +38,7 @@ tests/                  pytest: pipeline, bot (fakes), page (Playwright), script
   server, then loop Chromium in kiosk mode.
 - `frame-display.timer` fires at the start and end of `QUIET_HOURS` and shortly
   after boot, running `display.sh auto`, which turns the panel off or on with
-  wlopm or uhubctl. The page always draws a black overlay during quiet hours
+  uhubctl or wlopm. The page always draws a black overlay during quiet hours
   as the fallback.
 
 ## Order of work
