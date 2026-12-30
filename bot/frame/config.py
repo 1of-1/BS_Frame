@@ -8,6 +8,7 @@ missing BOT_TOKEN is fatal, and only for the bot.
 Also a small CLI used by install.sh:
     python -m frame.config render   # write www/config.json and state/frame.env
     python -m frame.config get KEY  # print one setting
+    python -m frame.config bootconfig|cmdline PATH  # print the edited boot file
 """
 
 from __future__ import annotations
@@ -27,7 +28,8 @@ log = logging.getLogger(__name__)
 # bot/frame/config.py -> repo root is two levels above the package.
 DEFAULT_FRAME_DIR = Path(__file__).resolve().parents[2]
 
-DISPLAY_POWER_MODES = ("wlopm", "uhubctl", "overlay")
+DISPLAY_POWER_MODES = ("uhubctl", "wlopm", "overlay")
+HOTPLUG_BITS = {"HDMI-A-1": 1, "HDMI-A-2": 2}  # vc4.force_hotplug, one bit per port
 ROTATIONS = (0, 90, 180, 270)
 _HHMM = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
 
@@ -121,7 +123,8 @@ class Settings:
     slide_seconds: float = 30.0
     fade_seconds: float = 2.0
     quiet_hours: tuple[str, str] | None = ("23:00", "07:00")
-    display_power: str = "wlopm"
+    display_power: str = "uhubctl"
+    hdmi_hold: bool = True  # keep the HDMI signal on while the screen is off
     rotate: int = 0
     max_edge: int = 1600
     max_photos: int = 2000
@@ -140,6 +143,11 @@ class Settings:
     @property
     def state_dir(self) -> Path:
         return self.frame_dir / "state"
+
+    @property
+    def force_hotplug(self) -> int:
+        """Value for vc4.force_hotplug in cmdline.txt; 0 leaves it out."""
+        return HOTPLUG_BITS.get(self.output, 0) if self.hdmi_hold else 0
 
     def is_allowed(self, user_id: int | None) -> bool:
         # Admins can always add photos, even if left out of ALLOWED_IDS.
@@ -184,9 +192,10 @@ class Settings:
                 log.warning("%s; using %s", exc, "-".join(s.quiet_hours or ()))
         mode = raw.get("DISPLAY_POWER", s.display_power).strip().lower() or s.display_power
         if mode not in DISPLAY_POWER_MODES:
-            log.warning("DISPLAY_POWER=%r is invalid; using wlopm", mode)
-            mode = "wlopm"
+            log.warning("DISPLAY_POWER=%r is invalid; using %s", mode, s.display_power)
+            mode = s.display_power
         s.display_power = mode
+        s.hdmi_hold = _bool(raw.get("HDMI_HOLD") or "on")
         rotate = num("ROTATE", 0, 0, 270, int)
         s.rotate = rotate if rotate in ROTATIONS else 0
         s.tz = raw.get("TZ", s.tz).strip() or s.tz
@@ -220,6 +229,7 @@ class Settings:
             "DISPLAY_POWER": self.display_power,
             "ROTATE": str(self.rotate),
             "OUTPUT": self.output,
+            "FORCE_HOTPLUG": str(self.force_hotplug),
             "QUIET_START": start,
             "QUIET_END": end,
             "FRAME_TZ": self.tz,
@@ -273,6 +283,39 @@ def render_boot_config(text: str, fan_gpio: int, fan_temp: int) -> str:
     return "\n".join(out) + "\n"
 
 
+# ---- HDMI signal: one setting in /boot/firmware/cmdline.txt ----
+#
+# With vc4.force_hotplug the Pi's display driver treats the screen as always
+# connected. labwc then keeps the output, and the signal, while the screen has
+# no power, so a screen that starts up finds a picture waiting. Takes effect
+# after a reboot.
+
+_HOTPLUG = re.compile(r"(?:^|\s+)vc4\.force_hotplug=(\S*)")
+
+
+def render_cmdline(text: str, bits: int) -> str:
+    """Return cmdline.txt with vc4.force_hotplug covering bits, or without it
+    when bits is 0. Only the first line is edited: the Pi ignores any others,
+    so the setting must never end up on a line of its own."""
+    line, newline, rest = text.partition("\n")
+    if "root=" not in line:
+        log.warning("cmdline.txt has no root= on its first line; leaving it alone")
+        return text
+    found = _HOTPLUG.findall(line)
+    current = 0
+    for value in found:
+        try:
+            current |= int(value, 0)
+        except ValueError:
+            pass  # not a number: replaced below
+    if (not found and not bits) or (len(found) == 1 and bits and current & bits == bits):
+        return text
+    line = _HOTPLUG.sub("", line).strip()
+    if bits:
+        line += f" vc4.force_hotplug={current | bits}"
+    return line + newline + rest
+
+
 # ---- config.json (read by the page; 'paused' is toggled by the bot) ----
 
 def config_json_path(settings: Settings) -> Path:
@@ -313,6 +356,9 @@ def main(argv: list[str] | None = None) -> int:
     b = sub.add_parser("bootconfig", help="print config.txt with the fan block applied")
     b.add_argument("path", type=Path)
     b.add_argument("--remove", action="store_true", help="remove the fan block instead")
+    c = sub.add_parser("cmdline", help="print cmdline.txt with the HDMI setting applied")
+    c.add_argument("path", type=Path)
+    c.add_argument("--remove", action="store_true", help="remove the HDMI setting instead")
     args = p.parse_args(argv)
 
     s = Settings.load(args.env, args.frame_dir)
@@ -320,6 +366,10 @@ def main(argv: list[str] | None = None) -> int:
         text = args.path.read_text(encoding="utf-8")
         gpio = 0 if args.remove else s.fan_gpio
         sys.stdout.write(render_boot_config(text, gpio, s.fan_temp))
+        return 0
+    if args.cmd == "cmdline":
+        text = args.path.read_text(encoding="utf-8")
+        sys.stdout.write(render_cmdline(text, 0 if args.remove else s.force_hotplug))
         return 0
     if args.cmd == "get":
         key = args.key.lower()

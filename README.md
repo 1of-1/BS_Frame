@@ -6,7 +6,7 @@ A Christmas gift for my parents: a 7-inch digital photo frame. Family members se
 Telegram ──► bot (frame-bot.service) ──► www/photos/*.jpg + www/photos.json
                                                       │
 Chromium kiosk (labwc autostart) ◄── http://127.0.0.1:8080 (frame-web.service)
-Night mode: frame-display.timer ──► scripts/display.sh (wlopm | uhubctl | overlay)
+Night mode: frame-display.timer ──► scripts/display.sh (uhubctl | wlopm | overlay)
 ```
 
 Nothing listens on the network: the bot uses long polling, and the web server binds to 127.0.0.1 only. See [PLAN.md](PLAN.md) for the layout, [DECISIONS.md](DECISIONS.md) for the judgment calls and what still needs checking on the real Pi, and [FAMILY.md](FAMILY.md) for the card to leave with the frame.
@@ -30,7 +30,7 @@ Nothing listens on the network: the bot uses long polling, and the web server bi
 
 ## 1. What you need
 
-You need a Raspberry Pi 4 Model B (3 GB is plenty), its official 5.1 V 3 A USB-C power supply, a 16 GB or larger microSD card (an "endurance" card is worth it for a device that runs all year), and the 7-inch 800×480 HDMI panel, connected to the Pi's HDMI 0 port (`HDMI-A-1`, the one nearest the USB-C socket) and powered from one of the Pi's USB-A ports. For cooling, the official Raspberry Pi 4 Case Fan, wired to the GPIO header (section 9).
+You need a Raspberry Pi 4 Model B (3 GB is plenty), its official 5.1 V 3 A USB-C power supply, a 16 GB or larger microSD card (an "endurance" card is worth it for a device that runs all year), and the 7-inch 800×480 HDMI panel, connected to the Pi's HDMI 0 port (`HDMI-A-1`, the one nearest the USB-C socket) and powered from one of the Pi's USB-A ports, which is how night mode switches it off (section 7). For cooling, the official Raspberry Pi 4 Case Fan, wired to the GPIO header (section 9).
 
 The official power supply matters. Under-voltage is the most common cause of a Pi that freezes after a few weeks, and the panel draws its power through the Pi. `scripts/healthcheck.sh` reports it.
 
@@ -105,7 +105,7 @@ Run the installer as your normal user (it uses `sudo` itself):
 ~/frame/scripts/install.sh
 ```
 
-It installs the packages (`python3-venv`, `wlopm`, `wlr-randr`, `uhubctl`, `curl`), creates `~/frame/.venv` with the pinned requirements, creates the photo folders, renders and starts the systemd units, writes `www/config.json`, adds the kiosk to `~/.config/labwc/autostart`, turns off screen blanking and Wi-Fi power saving, caps the journal at 50 MB, enables the hardware watchdog, sets up the case fan in `config.txt`, sets the time zone from `TZ`, and finishes with a checklist of anything left to do. It is idempotent, so run it again whenever you change `bot/.env`. Add `--dry-run` to see every action without changing anything.
+It installs the packages (`python3-venv`, `wlopm`, `wlr-randr`, `uhubctl`, `curl`), creates `~/frame/.venv` with the pinned requirements, creates the photo folders, renders and starts the systemd units, writes `www/config.json`, adds the kiosk to `~/.config/labwc/autostart`, turns off screen blanking and Wi-Fi power saving, caps the journal at 50 MB, enables the hardware watchdog, keeps the HDMI signal on in `cmdline.txt`, sets up the case fan in `config.txt`, sets the time zone from `TZ`, and finishes with a checklist of anything left to do. It is idempotent, so run it again whenever you change `bot/.env`. Add `--dry-run` to see every action without changing anything.
 
 Then reboot once so the desktop session starts the kiosk:
 
@@ -139,15 +139,17 @@ Do the same for yourself to find your own ID for `ADMIN_IDS`. Admins can always 
 
 ## 7. Choose a night mode
 
-During `QUIET_HOURS` (default `23:00-07:00`) the frame turns the screen off. A systemd timer fires at both ends of the period and 90 seconds after boot, and runs `scripts/display.sh auto`, which works out whether the screen should be on right now. The page also covers itself with black during quiet hours, whatever the mode, as a fallback.
+During `QUIET_HOURS` (default `23:00-07:00`) the frame turns the screen off. A systemd timer fires at both ends of the period and 90 seconds after boot, and runs `scripts/display.sh auto`, which works out whether the screen should be on right now, switches it, and checks that it really switched. If it didn't, systemd tries again every minute, up to ten times. The page also covers itself with black during quiet hours, whatever the mode, as a fallback.
 
 | `DISPLAY_POWER` | What happens at night | When to use it |
 |---|---|---|
-| `wlopm` (default) | The compositor powers the HDMI output down. | Most panels go to standby and dim their backlight when the signal stops. Try this first. |
-| `uhubctl` | USB power is cut, so a USB-powered panel switches fully off. | If the panel stays lit or shows a "No signal" box with `wlopm`. On a Pi 4 **all four USB ports switch together**, so nothing else should depend on them overnight (Wi-Fi and Ethernet are not on USB on a Pi 4). |
+| `uhubctl` (default) | The panel's USB power is cut, so it is fully off. In the morning it starts up fresh, as if it had just been plugged in. | The panel is powered from one of the Pi's USB-A ports. On a Pi 4 **all four USB ports switch together** (Wi-Fi and Ethernet are not on USB on a Pi 4). If a USB drive or USB network adapter is plugged in, the power stays on and the page only shows black. |
+| `wlopm` | The HDMI signal stops, and the panel goes to sleep by itself. | The panel has its own power supply. Some panels never wake from this: this frame's own panel stayed dark in the morning until it was unplugged. Try a whole night before you rely on it. |
 | `overlay` | Only the black overlay; the backlight stays on. | If neither of the above works with your panel. |
 
-Test them over SSH:
+**The HDMI signal stays on.** The installer adds `vc4.force_hotplug=1` to the single line in `/boot/firmware/cmdline.txt`, keeping a one-time backup in `cmdline.txt.frame-backup`. The Pi then treats the panel as always connected and keeps sending a picture while the panel has no power, so a panel that starts up finds one waiting. This takes effect **after a reboot**. To remove it, set `HDMI_HOLD=off` in `bot/.env`, run the installer again and reboot.
+
+Test night mode over SSH:
 
 ```bash
 ~/frame/scripts/display.sh off
@@ -220,7 +222,7 @@ Update to the latest code (keeps photos and settings):
 ~/frame/scripts/update.sh
 ```
 
-Check health (services, page, browser, temperature, `vcgencmd get_throttled`, disk, photo count, the bot's last error):
+Check health (services, night mode, page, browser, temperature, `vcgencmd get_throttled`, disk, photo count, the bot's last error):
 
 ```bash
 ~/frame/scripts/healthcheck.sh
@@ -299,7 +301,8 @@ If `photos.json` is lost but the photos survive, the bot rebuilds the list from 
 | Someone gets "This is a private photo frame" | Their ID isn't in `ALLOWED_IDS` | Add the ID it told them, then run `scripts/install.sh`. |
 | "That file is over 20 MB" | Telegram's bot download limit | Send it as a photo (compressed) instead of as a file, or copy it over and use `scripts/ingest`. |
 | Picture is upside down | Mounting orientation | `ROTATE=180` in `bot/.env`, `scripts/install.sh`, reboot. |
-| Screen stays lit at night | The panel ignores DPMS (`wlopm`) | Try `DISPLAY_POWER=uhubctl` (section 7). The page's black overlay still covers it meanwhile. |
+| Screen doesn't come back in the morning with `wlopm` | The panel slept through the returning signal, or the desktop lost track of it | Set `DISPLAY_POWER=uhubctl` in `bot/.env` (section 7), run `scripts/install.sh` and reboot. |
+| Screen stays lit at night, showing black | With `uhubctl`, the panel isn't powered from the Pi's USB ports, or a USB drive or network adapter is plugged in. With `wlopm`, the panel ignores the missing signal | `journalctl -u frame-display -n 20` says what happened. If the power can't be cut, use `DISPLAY_POWER=overlay`. |
 | Screen doesn't come back in the morning with `uhubctl` | The panel didn't re-detect HDMI after power-up | Run `scripts/display.sh on`. If it recurs, add `video=HDMI-A-1:800x480@60D` to `/boot/firmware/cmdline.txt` to force the output on, and reboot. |
 | Rotation lost after the night | The output was re-created when the panel lost power | `display.sh on` re-applies it. Reboot if it persists. |
 | Screen goes blank after 10 minutes | Screen blanking still on | `sudo raspi-config` → Display Options → Screen Blanking → No, and check for `swayidle` in `~/.config/labwc/autostart`. |

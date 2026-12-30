@@ -2,9 +2,15 @@
 # Runs as root (uhubctl needs it); display.sh drops to @USER@ for wlopm.
 [Unit]
 Description=Photo frame night mode (screen on/off from QUIET_HOURS)
+StartLimitIntervalSec=20min
+StartLimitBurst=10
 
 [Service]
 Type=oneshot
 # display.sh may wait up to 180 s for the desktop session after boot.
 TimeoutStartSec=300
+# display.sh fails if the screen didn't switch. Try again every minute, up to
+# ten times, instead of leaving it dark until the next evening.
+Restart=on-failure
+RestartSec=60
 ExecStart=@FRAME_DIR@/scripts/display.sh auto --wait 180

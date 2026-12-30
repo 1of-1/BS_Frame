@@ -12,6 +12,15 @@ bad() { row "$1" "FAIL  $2"; PROBLEMS=$((PROBLEMS + 1)); }
 ok() { row "$1" "ok    $2"; }
 warn() { row "$1" "warn  $2"; }
 
+DISPLAY_POWER=""
+FORCE_HOTPLUG=0
+FAN_GPIO=0
+FAN_TEMP=65
+if [ -r "$FRAME_DIR/state/frame.env" ]; then
+    # shellcheck source=/dev/null
+    . "$FRAME_DIR/state/frame.env"
+fi
+
 echo "Photo frame health — $(hostname) — $(date '+%F %T %Z')"
 echo
 
@@ -22,6 +31,14 @@ if command -v systemctl >/dev/null 2>&1 && systemctl list-units >/dev/null 2>&1;
     done
     next="$(systemctl list-timers frame-display.timer --no-legend 2>/dev/null | awk '{print $1, $2, $3}')"
     [ -n "$next" ] && row "night mode next" "$next"
+    result="$(systemctl show -p Result --value frame-display.service 2>/dev/null)"
+    if [ "${result:-success}" != success ]; then
+        bad "night mode" "the screen did not switch last time (journalctl -u frame-display -n 20)"
+    elif [ "$DISPLAY_POWER" = wlopm ]; then
+        warn "night mode" "wlopm, which some screens never wake from (README section 7)"
+    elif [ -n "$DISPLAY_POWER" ]; then
+        ok "night mode" "$DISPLAY_POWER"
+    fi
 else
     warn "systemd" "not available here"
 fi
@@ -38,6 +55,15 @@ elif pgrep -f "system/kiosk.sh" >/dev/null 2>&1; then
     warn "kiosk browser" "kiosk.sh running, Chromium not (yet) up"
 else
     bad "kiosk browser" "not running (see $FRAME_DIR/state/kiosk.log; reboot starts it)"
+fi
+
+hold=/sys/module/vc4/parameters/force_hotplug
+if [ "${FORCE_HOTPLUG:-0}" != 0 ] && [ -r "$hold" ]; then
+    if [ $(($(cat "$hold") & FORCE_HOTPLUG)) -ne 0 ]; then
+        ok "hdmi signal" "held on while the screen is off"
+    else
+        warn "hdmi signal" "not held on yet (reboot after install.sh)"
+    fi
 fi
 
 if command -v vcgencmd >/dev/null 2>&1; then
@@ -66,12 +92,6 @@ else
     if [ -n "$t" ]; then row "temperature" "$((t / 1000))'C"; else row "temperature" "unknown (no vcgencmd)"; fi
 fi
 
-FAN_GPIO=0
-FAN_TEMP=65
-if [ -r "$FRAME_DIR/state/frame.env" ]; then
-    # shellcheck source=/dev/null
-    . "$FRAME_DIR/state/frame.env"
-fi
 if [ "${FAN_GPIO:-0}" != 0 ]; then
     fan_state=""
     for dev in /sys/class/thermal/cooling_device*; do

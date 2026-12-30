@@ -46,6 +46,15 @@ for f in /etc/NetworkManager/conf.d/frame-wifi-powersave.conf \
 done
 as_root systemctl daemon-reexec || true
 as_root systemctl restart systemd-journald || true
+for boot_cmdline in ${BOOT_CMDLINE:-/boot/firmware/cmdline.txt /boot/cmdline.txt}; do
+    if [ -f "$boot_cmdline" ] && grep -q "vc4.force_hotplug=" "$boot_cmdline"; then
+        tmp="$(mktemp)"
+        env PYTHONPATH="$FRAME_DIR/bot" python3 -m frame.config cmdline --remove "$boot_cmdline" >"$tmp"
+        as_root cp "$tmp" "$boot_cmdline"
+        rm -f "$tmp"
+        echo "Removed the HDMI setting from $boot_cmdline (takes effect after a reboot)."
+    fi
+done
 for boot_config in /boot/firmware/config.txt /boot/config.txt; do
     if [ -f "$boot_config" ] && grep -q "BEGIN photo frame fan" "$boot_config"; then
         tmp="$(mktemp)"

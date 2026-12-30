@@ -14,7 +14,7 @@ def write_env(tmp_path, text):
 def test_defaults_without_env(tmp_path):
     s = Settings.load(base=tmp_path)
     assert s.bot_token == "" and s.slide_seconds == 30 and s.quiet_hours == ("23:00", "07:00")
-    assert s.display_power == "wlopm" and s.rotate == 0 and s.captions is False
+    assert s.display_power == "uhubctl" and s.rotate == 0 and s.captions is False
 
 
 def test_parses_example_env(tmp_path):
@@ -23,6 +23,7 @@ def test_parses_example_env(tmp_path):
     s = Settings.load(write_env(tmp_path, example), base=tmp_path)
     assert s.slide_seconds == 30 and s.fade_seconds == 2 and s.max_edge == 1600
     assert s.tz == "America/New_York"
+    assert s.display_power == "uhubctl" and s.force_hotplug == 1
 
 
 def test_parses_values_quotes_and_comments(tmp_path):
@@ -52,7 +53,7 @@ CAPTIONS=on
 def test_bad_values_fall_back(tmp_path):
     env = write_env(tmp_path, "SLIDE_SECONDS=abc\nROTATE=45\nDISPLAY_POWER=hdmi\nQUIET_HOURS=late\nMAX_EDGE=5\n")
     s = Settings.load(env, base=tmp_path)
-    assert s.slide_seconds == 30 and s.rotate == 0 and s.display_power == "wlopm"
+    assert s.slide_seconds == 30 and s.rotate == 0 and s.display_power == "uhubctl"
     assert s.quiet_hours == ("23:00", "07:00") and s.max_edge == 1600
 
 
@@ -75,9 +76,62 @@ def test_render_cli_writes_shell_env(tmp_path, capsys):
     write_env(tmp_path, "NAMES=1=Aunt May's\nQUIET_HOURS=off\n")
     assert config.main(["--frame-dir", str(tmp_path), "render"]) == 0
     env = (tmp_path / "state" / "frame.env").read_text()
-    assert "QUIET_START=''" in env and "DISPLAY_POWER=wlopm" in env
+    assert "QUIET_START=''" in env and "DISPLAY_POWER=uhubctl" in env and "FORCE_HOTPLUG=1" in env
     assert config.main(["--frame-dir", str(tmp_path), "get", "bot_token"]) == 0
     assert config.main(["--frame-dir", str(tmp_path), "get", "allowed_ids"]) == 0
+
+
+# ---------------------------------------------------------------- HDMI signal
+
+CMDLINE = "console=serial0,115200 console=tty1 root=PARTUUID=4b1e2c3d-02 rootfstype=ext4 rootwait quiet splash\n"
+
+
+def test_hdmi_hold_follows_the_output(tmp_path):
+    def value(text):
+        return Settings.load(write_env(tmp_path, text), base=tmp_path).force_hotplug
+    assert value("") == 1 and value("HDMI_HOLD=\n") == 1
+    assert value("OUTPUT=HDMI-A-2\n") == 2
+    assert value("HDMI_HOLD=off\n") == 0
+    assert value("OUTPUT=DSI-1\n") == 0  # not an HDMI port: nothing to hold
+
+
+def test_cmdline_gets_the_setting_once_and_gives_it_back():
+    once = config.render_cmdline(CMDLINE, 1)
+    assert once == CMDLINE.rstrip("\n") + " vc4.force_hotplug=1\n"
+    assert config.render_cmdline(once, 1) == once
+    assert config.render_cmdline(once, 0) == CMDLINE
+    assert config.render_cmdline(CMDLINE, 0) == CMDLINE
+
+
+def test_cmdline_stays_on_one_line():
+    for text in (CMDLINE.rstrip("\n"), CMDLINE.replace("\n", " \n"), CMDLINE.replace("\n", "\r\n")):
+        first = config.render_cmdline(text, 1).split("\n")[0]
+        assert first.endswith("quiet splash vc4.force_hotplug=1"), repr(text)
+
+
+def test_cmdline_respects_what_is_already_there():
+    both = CMDLINE.replace("\n", " vc4.force_hotplug=3\n")  # someone holds both ports
+    assert config.render_cmdline(both, 1) == both
+    other = CMDLINE.replace("console=tty1", "vc4.force_hotplug=2 console=tty1")
+    assert config.render_cmdline(other, 1) == CMDLINE.replace("\n", " vc4.force_hotplug=3\n")
+    zero = CMDLINE.replace("\n", " vc4.force_hotplug=0 vc4.force_hotplug=oops\n")
+    assert config.render_cmdline(zero, 1) == CMDLINE.replace("\n", " vc4.force_hotplug=1\n")
+
+
+def test_cmdline_that_looks_wrong_is_left_alone():
+    for text in ("", "\n", "quiet splash\n", "\nroot=PARTUUID=x\n"):
+        assert config.render_cmdline(text, 1) == text
+
+
+def test_cmdline_cli(tmp_path, capsys):
+    path = tmp_path / "cmdline.txt"
+    path.write_text(CMDLINE)
+    assert config.main(["--frame-dir", str(tmp_path), "cmdline", str(path)]) == 0
+    out = capsys.readouterr().out
+    assert out.endswith(" vc4.force_hotplug=1\n") and path.read_text() == CMDLINE
+    path.write_text(out)
+    assert config.main(["--frame-dir", str(tmp_path), "cmdline", "--remove", str(path)]) == 0
+    assert capsys.readouterr().out == CMDLINE
 
 
 # ---------------------------------------------------------------- case fan
