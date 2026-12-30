@@ -3,19 +3,23 @@
 #
 #   display.sh on | off      switch now
 #   display.sh auto          on or off depending on QUIET_HOURS (used by the timer)
-#   display.sh status        show what the compositor reports
+#   display.sh status        show what the USB ports or the compositor report
 #
-# Options: --wait N   wait up to N seconds for the Wayland session (wlopm mode)
+# Options: --wait N   wait up to N seconds for the Wayland session
 #          --dry-run  print the command instead of running it
 # The method comes from DISPLAY_POWER in bot/.env (via state/frame.env):
-#   wlopm   - wlopm --off/--on <output> inside the user's Wayland session
 #   uhubctl - cut USB power to the screen: uhubctl -l 1-1 -a off/on
 #             (on a Pi 4 all four USB ports switch together)
+#   wlopm   - wlopm --off/--on <output> inside the user's Wayland session
 #   overlay - do nothing; the page draws a black overlay during quiet hours
+#
+# uhubctl and wlopm both exit 0 when nothing was switched, so the result is
+# read back and checked. Exit status 1 means the screen did not switch;
+# frame-display.service then tries again.
 set -euo pipefail
 
 FRAME_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DISPLAY_POWER=wlopm
+DISPLAY_POWER=uhubctl
 OUTPUT=HDMI-A-1
 ROTATE=0
 QUIET_START=23:00
@@ -25,6 +29,11 @@ if [ -r "$ENV_FILE" ]; then
     # shellcheck source=/dev/null
     . "$ENV_FILE"
 fi
+
+PAUSE="${FRAME_PAUSE:-4}"      # seconds between tries, and for the panel to start up
+SYSFS="${FRAME_SYSFS:-/sys}"  # only changed by the tests
+SUDO=(sudo)
+[ "$(id -u)" -eq 0 ] && SUDO=()
 
 action="${1:-}"
 [ $# -gt 0 ] && shift
@@ -84,7 +93,10 @@ find_wayland() {
                 return 0
             fi
         done
-        [ "$SECONDS" -lt "$deadline" ] || return 1
+        if [ "$SECONDS" -ge "$deadline" ]; then
+            WAIT=0  # waited once; later calls shouldn't wait all over again
+            return 1
+        fi
         sleep 3
     done
 }
@@ -106,7 +118,55 @@ in_session() {  # run a command as the frame user inside its Wayland session
     fi
 }
 
-wlopm_cmd() { in_session wlopm "$@"; }
+output_state() {  # what the compositor says about the output: on, off, or nothing if it's gone
+    in_session wlopm 2>/dev/null | awk -v o="$OUTPUT" '$1 == o { print $2; exit }'
+}
+
+output_power() {  # output_power on|off
+    local want=$1 now _
+    for _ in 1 2 3; do
+        in_session wlopm "--$want" "$OUTPUT" || true
+        [ "$DRY_RUN" -eq 0 ] || return 0
+        now="$(output_state || true)"
+        [ "$now" != "$want" ] || return 0
+        sleep "$PAUSE"
+    done
+    if [ -n "$now" ]; then log "$OUTPUT is still $now"; else log "the desktop has lost $OUTPUT"; fi
+    return 1
+}
+
+usb_state() {  # power on the ports of hub 1-1 and its USB 3 twin: on, off, mixed or unknown
+    local ports
+    ports="$("${SUDO[@]}" uhubctl -l 1-1 2>/dev/null | sed -n 's/ \[.*//; /^ *Port /p' || true)"
+    if [ -z "$ports" ]; then echo unknown
+    elif ! grep -qv ' power' <<<"$ports"; then echo on
+    elif ! grep -q ' power' <<<"$ports"; then echo off
+    else echo mixed; fi
+}
+
+usb_power() {  # usb_power on|off
+    local want=$1 now _
+    local cmd=("${SUDO[@]}" uhubctl -l 1-1 -a "$want")
+    if [ "$DRY_RUN" -eq 1 ]; then run "${cmd[@]}"; return 0; fi
+    for _ in 1 2 3; do
+        "${cmd[@]}" >/dev/null || true
+        now="$(usb_state)"
+        [ "$now" != "$want" ] || return 0
+        sleep "$PAUSE"
+    done
+    log "USB power did not turn $want (uhubctl reports: $now)"
+    return 1
+}
+
+usb_in_use() {  # name a USB drive or network adapter, if one is plugged in
+    local entry
+    for entry in "$SYSFS"/class/block/* "$SYSFS"/class/net/*; do
+        case "$(readlink -f "$entry" || true)" in
+            */usb[0-9]*/*) basename "$entry"; return 0 ;;
+        esac
+    done
+    return 1
+}
 
 reapply_rotation() {
     # If the panel lost power, the compositor may re-create the output with
@@ -120,32 +180,47 @@ reapply_rotation() {
             return 0
         fi
         [ "$DRY_RUN" -eq 1 ] && return 0
-        sleep 3
+        sleep "$PAUSE"
     done
     log "could not re-apply rotation $transform to $OUTPUT"
 }
 
-uhubctl_cmd() {
-    if [ "$(id -u)" -eq 0 ]; then
-        run uhubctl -l 1-1 -a "$1"
-    else
-        run sudo uhubctl -l 1-1 -a "$1"
+undo_other_modes() {
+    # DISPLAY_POWER may have been changed during the night. Turn back on
+    # whatever the earlier mode left off, or the screen would stay dark.
+    [ "$DRY_RUN" -eq 0 ] || return 0
+    if [ "$DISPLAY_POWER" != uhubctl ] && command -v uhubctl >/dev/null 2>&1; then
+        [ ${#SUDO[@]} -eq 0 ] || local SUDO=(sudo -n)  # don't stop to ask for a password
+        if [ "$(usb_state)" = off ]; then usb_power on || true; fi
+    fi
+    if [ "$DISPLAY_POWER" != wlopm ] && find_wayland && [ "$(output_state || true)" = off ]; then
+        output_power on || true
     fi
 }
 
 switch() {  # switch on|off
-    local state=$1
+    local state=$1 failed=0 device
     case "$DISPLAY_POWER" in
-        wlopm) wlopm_cmd "--$state" "$OUTPUT" ;;
-        uhubctl) uhubctl_cmd "$state" ;;
+        uhubctl)
+            if [ "$state" = off ] && device="$(usb_in_use)"; then
+                log "keeping USB power on because $device uses it (the page shows black instead)"
+                return 0
+            fi
+            usb_power "$state" || failed=1
+            ;;
+        wlopm) output_power "$state" || failed=1 ;;
         overlay) log "DISPLAY_POWER=overlay: nothing to switch (the page shows black at night)" ;;
         *) log "unknown DISPLAY_POWER=$DISPLAY_POWER"; return 2 ;;
     esac
-    log "screen $state ($DISPLAY_POWER)"
-    if [ "$state" = on ] && [ "$DISPLAY_POWER" = uhubctl ]; then
-        [ "$DRY_RUN" -eq 1 ] || sleep 4  # give the panel time to come up
-        reapply_rotation || true
+    [ "$failed" -eq 1 ] || log "screen $state ($DISPLAY_POWER)"
+    if [ "$state" = on ]; then
+        undo_other_modes
+        if [ "$DISPLAY_POWER" = uhubctl ]; then
+            [ "$DRY_RUN" -eq 1 ] || sleep "$PAUSE"  # give the panel time to come up
+            reapply_rotation || true
+        fi
     fi
+    return "$failed"
 }
 
 case "$action" in
@@ -155,8 +230,8 @@ case "$action" in
         ;;
     status)
         case "$DISPLAY_POWER" in
-            wlopm) wlopm_cmd ;;
-            uhubctl) run uhubctl -l 1-1 ;;
+            wlopm) in_session wlopm ;;
+            uhubctl) run "${SUDO[@]}" uhubctl -l 1-1 ;;
             *) log "DISPLAY_POWER=$DISPLAY_POWER" ;;
         esac
         if in_quiet_hours; then log "now inside quiet hours ($QUIET_START-$QUIET_END)"; else log "now outside quiet hours"; fi

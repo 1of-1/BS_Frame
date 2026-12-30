@@ -83,6 +83,36 @@ def test_install_quiet_hours_off_renders_boot_only_timer(tmp_path):
     assert "OnBootSec=90s" in timer
 
 
+def test_install_dry_run_holds_the_hdmi_signal(tmp_path):
+    cmdline = tmp_path / "cmdline.txt"
+    cmdline.write_text("console=tty1 root=PARTUUID=abc-02 rootwait quiet\n")
+    before = cmdline.read_text()
+    res = sh("bash", ROOT / "scripts" / "install.sh", "--dry-run", env={"BOOT_CMDLINE": str(cmdline)})
+    assert res.returncode == 0, res.stderr
+    assert "+console=tty1 root=PARTUUID=abc-02 rootwait quiet vc4.force_hotplug=1" in res.stdout
+    assert cmdline.read_text() == before, "dry run must not touch cmdline.txt"
+
+    cmdline.write_text(before.replace("\n", " vc4.force_hotplug=1\n"))
+    res = sh("bash", ROOT / "scripts" / "install.sh", "--dry-run", env={"BOOT_CMDLINE": str(cmdline)})
+    assert f"unchanged: {cmdline}" in res.stdout
+    res = sh("bash", ROOT / "scripts" / "uninstall.sh", "--dry-run", env={"BOOT_CMDLINE": str(cmdline)})
+    assert f"Removed the HDMI setting from {cmdline}" in res.stdout
+
+
+def test_install_points_out_the_old_night_mode(tmp_path):
+    env_file = tmp_path / "test.env"
+    for mode, expected in (("wlopm", True), ("uhubctl", False), ("overlay", False)):
+        env_file.write_text(f"DISPLAY_POWER={mode}\n")
+        res = sh("bash", ROOT / "scripts" / "install.sh", "--dry-run", env={"FRAME_ENV": str(env_file)})
+        assert res.returncode == 0, res.stderr
+        assert ("some screens never wake from" in res.stdout) is expected, mode
+
+
+def test_night_mode_is_retried_when_the_screen_does_not_switch(rendered_units):
+    unit = (rendered_units / "frame-display.service").read_text()
+    assert "Restart=on-failure" in unit and "RestartSec=60" in unit
+
+
 @pytest.fixture(scope="module")
 def rendered_units(tmp_path_factory):
     out = tmp_path_factory.mktemp("units")
@@ -177,37 +207,139 @@ def test_display_overlay_and_quiet_off(frame_env):
     assert "wlopm --on" in res.stdout
 
 
-def test_display_finds_wayland_socket_and_calls_wlopm(tmp_path, frame_env):
-    """Real (non-dry) path with a fake wlopm and a fake runtime dir."""
+@pytest.fixture
+def desk(tmp_path, frame_env):
+    """display.sh for real, with stand-ins for the desktop session, wlopm,
+    uhubctl and wlr-randr. Both power tools exit 0 whatever happens, as the
+    real ones do."""
     if os.geteuid() != 0:
         pytest.skip("needs root to create /run/user/<uid>")
     import socket
-    uid = os.getuid()
-    rundir = Path(f"/run/user/{uid}")
+    fakebin, sysfs, log = tmp_path / "bin", tmp_path / "sys", tmp_path / "calls.log"
+    fakebin.mkdir()
+    for name in ("block", "net"):
+        (sysfs / "class" / name).mkdir(parents=True)
+    usb, output, stuck = tmp_path / "usb", tmp_path / "output", tmp_path / "stuck"
+    usb.write_text("on")
+    output.write_text("on")
+    tools = {
+        "wlopm": f"""
+            [ $# = 0 ] || echo "wlopm $WAYLAND_DISPLAY $XDG_RUNTIME_DIR $*" >>{log}
+            [ -s {output} ] || {{ [ $# = 0 ] || echo "ERROR: Output '$2' does not exist." >&2; exit 0; }}
+            case "$1" in --on) printf on >{output} ;; --off) printf off >{output} ;; esac
+            [ $# = 0 ] && echo "HDMI-A-1 $(cat {output})"
+            exit 0""",
+        "uhubctl": f"""
+            [ "$3" = -a ] && {{ echo "uhubctl $*" >>{log}; [ -e {stuck} ] || printf "$4" >{usb}; }}
+            if [ "$(cat {usb})" = on ]; then a="0100 power"; b="02a0 power 5gbps Rx.Detect"
+            else a="0000 off"; b="0080 off"; fi
+            echo "Current status for hub 1-1 [2109:3431 USB2.0 Hub, USB 2.10, 4 ports, ppps]"
+            for p in 1 2 3; do echo "  Port $p: $a"; done
+            echo "  Port 4: $a [1a86:e5e3 with power in its name]"
+            echo "Current status for hub 2 [1d6b:0003 Linux xhci-hcd, USB 3.00, 4 ports, ppps]"
+            for p in 1 2 3 4; do echo "  Port $p: $b"; done""",
+        "wlr-randr": f'echo "wlr-randr $*" >>{log}',
+    }
+    for name, body in tools.items():
+        (fakebin / name).write_text(f"#!/bin/bash\n{body}\n")
+        (fakebin / name).chmod(0o755)
+
+    rundir = Path(f"/run/user/{os.getuid()}")
     created = not rundir.exists()
     rundir.mkdir(parents=True, exist_ok=True)
     sock_path = rundir / "wayland-7"
+    sock_path.unlink(missing_ok=True)
     s = socket.socket(socket.AF_UNIX)
+    s.bind(str(sock_path))
+    (rundir / "wayland-7.lock").touch()
+
+    class Desk:
+        def run(self, action, mode, **env):
+            log.write_text("")
+            return sh("bash", ROOT / "scripts" / "display.sh", action, env={
+                "FRAME_ENV_SH": frame_env(DISPLAY_POWER=mode), "FRAME_PAUSE": "0", "FRAME_SYSFS": str(sysfs),
+                "PATH": f"{fakebin}{os.pathsep}{os.environ['PATH']}", **env})
+
+        def plug_in(self, kind, name, bus="pci0000:00/0000:01:00.0/usb2/2-1"):
+            device = sysfs / "devices" / bus / name
+            device.mkdir(parents=True)
+            (sysfs / "class" / kind / name).symlink_to(device)
+
+        calls = property(lambda self: log.read_text().splitlines())
+        usb = property(lambda self: usb.read_text(), lambda self, v: usb.write_text(v))
+        output = property(lambda self: output.read_text(), lambda self, v: output.write_text(v))
+        stuck_usb = staticmethod(stuck.touch)
+
+    Desk.rundir = rundir
     try:
-        if sock_path.exists():
-            sock_path.unlink()
-        s.bind(str(sock_path))
-        (rundir / "wayland-7.lock").touch()
-        fakebin = tmp_path / "bin"
-        fakebin.mkdir()
-        log = tmp_path / "wlopm.log"
-        (fakebin / "wlopm").write_text(f'#!/bin/sh\necho "$WAYLAND_DISPLAY $XDG_RUNTIME_DIR $*" >> {log}\n')
-        (fakebin / "wlopm").chmod(0o755)
-        res = sh("bash", ROOT / "scripts" / "display.sh", "off",
-                 env={"FRAME_ENV_SH": frame_env(), "PATH": f"{fakebin}:{os.environ['PATH']}"})
-        assert res.returncode == 0, res.stdout + res.stderr
-        assert log.read_text().strip() == f"wayland-7 {rundir} --off HDMI-A-1"
+        yield Desk()
     finally:
         s.close()
         for p in (sock_path, rundir / "wayland-7.lock"):
             p.unlink(missing_ok=True)
         if created:
             shutil.rmtree(rundir, ignore_errors=True)
+
+
+def test_display_finds_wayland_socket_and_calls_wlopm(desk):
+    res = desk.run("off", "wlopm")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert desk.calls == [f"wlopm wayland-7 {desk.rundir} --off HDMI-A-1"]
+    assert desk.output == "off" and "screen off (wlopm)" in res.stdout
+
+
+def test_display_does_not_claim_a_lost_screen_is_on(desk):
+    """The 7 AM bug: wlopm exits 0 for an output that is gone, and the frame
+    logged "screen on" while the screen stayed dark."""
+    desk.output = ""
+    res = desk.run("on", "wlopm")
+    assert res.returncode == 1
+    assert "does not exist" in res.stderr and "the desktop has lost HDMI-A-1" in res.stdout
+    assert "screen on" not in res.stdout
+    assert len([c for c in desk.calls if "--on" in c]) == 3, "should try more than once"
+
+
+def test_display_cuts_and_restores_usb_power(desk):
+    res = desk.run("auto", "uhubctl", FRAME_NOW="23:00")
+    assert res.returncode == 0 and desk.usb == "off", res.stdout + res.stderr
+    assert "screen off (uhubctl)" in res.stdout
+    assert desk.output == "on", "the HDMI signal has to stay on"
+    res = desk.run("auto", "uhubctl", FRAME_NOW="07:00")
+    assert res.returncode == 0 and desk.usb == "on", res.stdout + res.stderr
+    assert "screen on (uhubctl)" in res.stdout
+    assert "wlr-randr --output HDMI-A-1 --transform normal" in desk.calls
+
+
+def test_display_reports_usb_power_that_does_not_switch(desk):
+    desk.stuck_usb()
+    res = desk.run("off", "uhubctl")
+    assert res.returncode == 1
+    assert "USB power did not turn off (uhubctl reports: on)" in res.stdout and "screen off" not in res.stdout
+    desk.usb = "off"
+    res = desk.run("on", "uhubctl")
+    assert res.returncode == 1 and "screen on" not in res.stdout
+    assert any(c.startswith("wlr-randr") for c in desk.calls), "should still try everything that could help"
+
+
+@pytest.mark.parametrize("kind,name", [("block", "sda"), ("net", "eth1")])
+def test_display_never_cuts_power_to_a_usb_drive_or_network_adapter(desk, kind, name):
+    desk.plug_in("net", "eth0", bus="platform/scb/fd580000.ethernet/net")  # the Pi 4's own socket isn't USB
+    assert desk.run("off", "uhubctl").returncode == 0 and desk.usb == "off"
+    desk.usb = "on"
+    desk.plug_in(kind, name)
+    res = desk.run("off", "uhubctl")
+    assert res.returncode == 0 and desk.usb == "on" and not desk.calls
+    assert f"keeping USB power on because {name} uses it" in res.stdout and "screen off" not in res.stdout
+
+
+@pytest.mark.parametrize("old,new", [("uhubctl", "overlay"), ("uhubctl", "wlopm"),
+                                     ("wlopm", "uhubctl"), ("wlopm", "overlay")])
+def test_changing_night_mode_during_the_night_does_not_strand_the_screen(desk, old, new):
+    assert desk.run("off", old).returncode == 0
+    assert "off" in (desk.usb, desk.output)
+    res = desk.run("on", new)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert (desk.usb, desk.output) == ("on", "on")
 
 
 # ---------------------------------------------------------------- kiosk.sh

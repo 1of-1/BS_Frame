@@ -209,6 +209,8 @@ token_set="$(cfg get bot_token)"
 [ -n "$token_set" ] || todo "Put BOT_TOKEN (from @BotFather) in $ENV_FILE, then run scripts/install.sh again"
 [ -n "$(cfg get allowed_ids)" ] || todo "ALLOWED_IDS is empty: have each family member message the bot, add the IDs it replies with, re-run install.sh"
 [ -n "$(cfg get admin_ids)" ] || todo "ADMIN_IDS is empty: add your own ID to use /status, /pause and /resume"
+[ "$(cfg get display_power)" != wlopm ] ||
+    todo "Night mode is wlopm, which some screens never wake from. If yours is powered from the Pi's USB port, set DISPLAY_POWER=uhubctl in $ENV_FILE and run scripts/install.sh again (README section 7)"
 
 # ---------------------------------------------------------------- time zone
 
@@ -310,15 +312,52 @@ EOF
     as_root systemctl daemon-reexec
 fi
 
-# ---------------------------------------------------------------- case fan
+# ---------------------------------------------------------------- boot files
+
+boot_file() {  # boot_file NAME  -> its path, or nothing if this isn't a Pi
+    local dir
+    for dir in /boot/firmware /boot; do
+        if [ -f "$dir/$1" ]; then echo "$dir/$1"; return; fi
+    done
+}
+
+# put_boot_file NEW DEST   Boot files live on a FAT partition: plain cp + rename
+# (no chmod/chown, which FAT refuses), with a one-time backup.
+put_boot_file() {
+    chmod 644 "$1"
+    [ -f "$2.frame-backup" ] || "${SUDO[@]}" cp "$2" "$2.frame-backup"
+    "${SUDO[@]}" cp "$1" "$2.frame-new"
+    "${SUDO[@]}" mv "$2.frame-new" "$2"
+    sync
+    note "updated $2 (backup: $2.frame-backup)"
+}
+
+say "HDMI signal"
+BOOT_CMDLINE="${BOOT_CMDLINE:-$(boot_file cmdline.txt)}"
+if [ -z "$BOOT_CMDLINE" ]; then
+    note "no cmdline.txt found (not a Raspberry Pi?); skipping"
+else
+    if [ "$(cfg get force_hotplug)" = 0 ]; then
+        note "not held on (HDMI_HOLD=off, or OUTPUT isn't an HDMI port)"
+    else
+        note "held on while the screen is off, so a waking screen finds a picture"
+    fi
+    new_boot="$(mktemp)"
+    cfg cmdline "$BOOT_CMDLINE" >"$new_boot"
+    if cmp -s "$new_boot" "$BOOT_CMDLINE"; then
+        note "unchanged: $BOOT_CMDLINE"
+    elif dry; then
+        note "[dry-run] would change $BOOT_CMDLINE:"
+        diff -u "$BOOT_CMDLINE" "$new_boot" | sed 's/^/        | /' || true
+    else
+        put_boot_file "$new_boot" "$BOOT_CMDLINE"
+        todo "Reboot (sudo reboot) so the HDMI setting takes effect"
+    fi
+    rm -f "$new_boot"
+fi
 
 say "Case fan"
-BOOT_CONFIG="${BOOT_CONFIG:-}"
-if [ -z "$BOOT_CONFIG" ]; then
-    for candidate in /boot/firmware/config.txt /boot/config.txt; do
-        if [ -f "$candidate" ]; then BOOT_CONFIG="$candidate"; break; fi
-    done
-fi
+BOOT_CONFIG="${BOOT_CONFIG:-$(boot_file config.txt)}"
 if [ -z "$BOOT_CONFIG" ]; then
     note "no config.txt found (not a Raspberry Pi?); skipping"
 else
@@ -336,13 +375,7 @@ else
         note "[dry-run] would change $BOOT_CONFIG:"
         diff -u "$BOOT_CONFIG" "$new_boot" | sed 's/^/        | /' || true
     else
-        # config.txt lives on the FAT boot partition: plain cp + rename (no
-        # chmod/chown, which FAT refuses), with a one-time backup.
-        [ -f "$BOOT_CONFIG.frame-backup" ] || "${SUDO[@]}" cp "$BOOT_CONFIG" "$BOOT_CONFIG.frame-backup"
-        "${SUDO[@]}" cp "$new_boot" "$BOOT_CONFIG.frame-new"
-        "${SUDO[@]}" mv "$BOOT_CONFIG.frame-new" "$BOOT_CONFIG"
-        sync
-        note "updated $BOOT_CONFIG (backup: $BOOT_CONFIG.frame-backup)"
+        put_boot_file "$new_boot" "$BOOT_CONFIG"
         todo "Reboot (sudo reboot) so the new fan setting takes effect"
     fi
     rm -f "$new_boot"
